@@ -65,7 +65,7 @@ function esHttpsReq(req) {
   return req.headers['x-forwarded-proto'] === 'https';
 }
 
-function guardarSuperSesion(req, res, { base, authHeaders, usuario }) {
+function guardarSuperSesion(req, res, { base, authHeaders, usuario, esSuperadmin = false }) {
   // Purga sesiones vencidas
   const ahora = Date.now();
   for (const [k, s] of superSesiones) {
@@ -75,8 +75,8 @@ function guardarSuperSesion(req, res, { base, authHeaders, usuario }) {
     }
   }
   const sid = randomBytes(24).toString('base64url');
-  superSesiones.set(sid, { base, authHeaders, usuario, expira: ahora + TTL_SESION_MS });
-  const cookie = `${COOKIE_SID}=${sid}; Path=/api/gp-mensajes; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(TTL_SESION_MS / 1000)}${esHttpsReq(req) ? '; Secure' : ''}`;
+  superSesiones.set(sid, { base, authHeaders, usuario, esSuperadmin: !!esSuperadmin, expira: ahora + TTL_SESION_MS });
+  const cookie = `${COOKIE_SID}=${sid}; Path=/api/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(TTL_SESION_MS / 1000)}${esHttpsReq(req) ? '; Secure' : ''}`;
   res.setHeader('Set-Cookie', cookie);
 }
 
@@ -171,14 +171,19 @@ async function leerCuerpoJson(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
-async function apiGet(base, path, headers) {
+async function apiGetDetalle(base, path, headers) {
   try {
     const r = await fetch(`${base}${path}`, { headers });
-    if (!r.ok) return null;
-    return await r.json().catch(() => null);
-  } catch {
-    return null;
+    const data = await r.json().catch(() => null);
+    return { ok: r.ok, status: r.status, data };
+  } catch (err) {
+    return { ok: false, status: 502, data: { error: err.message } };
   }
+}
+
+async function apiGet(base, path, headers) {
+  const r = await apiGetDetalle(base, path, headers);
+  return r.ok ? r.data : null;
 }
 
 async function apiPost(base, path, body, headers) {
@@ -609,13 +614,20 @@ async function sincronizarGesPro(req, res) {
     const esSuperadmin = authResp.data?.usuario?.superadmin_principal !== undefined
       ? !!authResp.data.usuario.superadmin_principal
       : !!authResp.data?.usuario?.superadmin;
+    const uAuth = authResp.data?.usuario || {};
+    const esAdmin = esSuperadmin
+      || !!uAuth.superadmin
+      || uAuth.rol === 'admin'
+      || (Array.isArray(uAuth.roles) && uAuth.roles.includes('admin'))
+      || (Array.isArray(uAuth.empresas) && uAuth.empresas.some((e) => e.rol === 'admin' || (Array.isArray(e.roles) && e.roles.includes('admin'))));
     let mantenerSesionSuper = false;
 
     try {
-      const [empresasRaw, puenteSeniat, plataformaUsuarios] = await Promise.all([
+      const [empresasRaw, puenteSeniat, plataformaUsuarios, errUsuariosRes] = await Promise.all([
         apiGet(base, '/api/empresas?resumen=1', authHeaders),
         apiGet(base, '/api/seniat/puente', authHeaders),
         apiGet(base, '/api/plataforma/usuarios', authHeaders),
+        esAdmin ? apiGetDetalle(base, '/api/config/errores-usuarios?dias=14&incluir_pruebas=1', authHeaders) : Promise.resolve(null),
       ]);
 
       if (!Array.isArray(empresasRaw)) {
@@ -678,22 +690,31 @@ async function sincronizarGesPro(req, res) {
         }));
       }
 
-      if (esSuperadmin) {
+      if (esSuperadmin || esAdmin) {
         mantenerSesionSuper = true;
         guardarSuperSesion(req, res, {
           base,
           authHeaders,
+          esSuperadmin,
           usuario: authResp.data?.usuario?.nombre || authResp.data?.usuario?.usuario || usuario,
         });
       }
+
+      const erroresUsuarios = errUsuariosRes?.ok
+        ? { disponible: true, ...errUsuariosRes.data }
+        : (errUsuariosRes?.status === 404
+            ? { disponible: false, versionPendiente: true }
+            : null);
 
       return enviarJson(res, 200, {
         ok: true,
         origen: base,
         usuario: authResp.data?.usuario?.nombre || authResp.data?.usuario?.usuario || usuario,
         esSuperadmin,
+        esAdmin,
         totalEmpresas: empresasProcesadas.length,
         empresas: empresasProcesadas,
+        erroresUsuarios,
       });
     } finally {
       if (!mantenerSesionSuper) {
@@ -707,7 +728,7 @@ async function sincronizarGesPro(req, res) {
 
 async function gpMensajesConfigGet(req, res) {
   const ses = obtenerSuperSesion(req);
-  if (!ses) return enviarJson(res, 401, { error: 'Inicia sesión como superadministrador para configurar los reportes de GP Mensajes.' });
+  if (!ses?.esSuperadmin) return enviarJson(res, 401, { error: 'Inicia sesión como superadministrador para configurar los reportes de GP Mensajes.' });
   const [lista, bitacora] = await Promise.all([
     apiGet(ses.base, '/api/config/agentes', ses.authHeaders),
     apiGet(ses.base, '/api/config/agentes/bitacora?agente=implementacion&limite=20', ses.authHeaders),
@@ -744,7 +765,7 @@ async function gpMensajesConfigGet(req, res) {
 
 async function gpMensajesConfigPut(req, res) {
   const ses = obtenerSuperSesion(req);
-  if (!ses) return enviarJson(res, 401, { error: 'Inicia sesión como superadministrador para guardar esta configuración.' });
+  if (!ses?.esSuperadmin) return enviarJson(res, 401, { error: 'Inicia sesión como superadministrador para guardar esta configuración.' });
   const body = await leerCuerpoJson(req);
   const r = await apiPut(ses.base, '/api/config/agentes', {
     clave: 'implementacion',
@@ -760,11 +781,47 @@ async function gpMensajesConfigPut(req, res) {
 
 async function gpMensajesEnviar(req, res) {
   const ses = obtenerSuperSesion(req);
-  if (!ses) return enviarJson(res, 401, { error: 'Inicia sesión como superadministrador para enviar reportes.' });
+  if (!ses?.esSuperadmin) return enviarJson(res, 401, { error: 'Inicia sesión como superadministrador para enviar reportes.' });
   const body = await leerCuerpoJson(req);
   const tipo = body.tipo === 'SEMANAL' ? 'SEMANAL' : 'DIARIO';
   const r = await apiPost(ses.base, '/api/config/agentes/ejecutar', { clave: 'implementacion', tipo }, ses.authHeaders);
   if (!r.ok) return enviarJson(res, r.status || 400, { error: r.data?.error || 'No se pudo enviar el reporte a GP Mensajes' });
+  return enviarJson(res, 200, r.data);
+}
+
+async function erroresUsuariosGet(req, res, reqUrl) {
+  const ses = obtenerSuperSesion(req);
+  if (!ses) return enviarJson(res, 401, { error: 'Conecta con GesPro Administrativo para consultar el análisis de errores en vivo.' });
+  const qs = new URLSearchParams();
+  for (const k of ['dias', 'dia', 'empresa', 'incluir_pruebas']) {
+    const v = reqUrl.searchParams.get(k);
+    if (v !== null && v !== '') qs.set(k, v);
+  }
+  const path = `/api/config/errores-usuarios${qs.toString() ? `?${qs.toString()}` : ''}`;
+  const r = await apiGetDetalle(ses.base, path, ses.authHeaders);
+  if (r.status === 404) {
+    return enviarJson(res, 200, { disponible: false, versionPendiente: true });
+  }
+  if (!r.ok) {
+    return enviarJson(res, r.status || 502, { error: r.data?.error || 'No se pudo consultar el análisis de errores en GesPro.' });
+  }
+  return enviarJson(res, 200, { disponible: true, ...r.data });
+}
+
+async function erroresUsuariosInterpretar(req, res) {
+  const ses = obtenerSuperSesion(req);
+  if (!ses) return enviarJson(res, 401, { error: 'Conecta con GesPro Administrativo para solicitar la interpretación con IA.' });
+  const body = await leerCuerpoJson(req);
+  const r = await apiPost(ses.base, '/api/config/errores-usuarios/interpretar', {
+    dias: body.dias,
+    dia: body.dia,
+    empresa: body.empresa,
+    incluir_pruebas: body.incluir_pruebas,
+    usuario: body.usuario,
+  }, ses.authHeaders);
+  if (!r.ok) {
+    return enviarJson(res, r.status || 400, { error: r.data?.error || 'No se pudo generar el análisis con IA.' });
+  }
   return enviarJson(res, 200, r.data);
 }
 
@@ -793,6 +850,14 @@ const server = createServer(async (req, res) => {
 
   if (reqUrl.pathname === '/api/gp-mensajes/enviar' && req.method === 'POST') {
     return gpMensajesEnviar(req, res);
+  }
+
+  if (reqUrl.pathname === '/api/errores-usuarios' && req.method === 'GET') {
+    return erroresUsuariosGet(req, res, reqUrl);
+  }
+
+  if (reqUrl.pathname === '/api/errores-usuarios/interpretar' && req.method === 'POST') {
+    return erroresUsuariosInterpretar(req, res);
   }
 
   let relPath = decodeURIComponent(reqUrl.pathname);

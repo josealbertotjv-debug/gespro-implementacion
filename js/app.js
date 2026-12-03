@@ -4,7 +4,7 @@
    ===================================================================== */
 
 (() => {
-const { ACADEMIA_URL, FASES_PLANTILLA, MODULOS_CATALOGO, crearDatosIniciales, crearEmpresaNueva } = window.GesProPulseData;
+const { ACADEMIA_URL, FASES_PLANTILLA, MODULOS_CATALOGO, crearDatosIniciales, crearEmpresaNueva, crearDemoErroresUsuarios } = window.GesProPulseData;
 
 const STORAGE_KEY = 'gespro_pulse_estado_v1';
 const THEME_KEY = 'gespro_pulse_tema_v1';
@@ -22,6 +22,7 @@ const state = {
   accesoUsuarios: false,   // true cuando se abre /?acceso=1 (portal de acceso para usuarios de GesPro)
   autenticadoPortal: false,
   esSuperadminPortal: false,
+  esAdminPortal: false,
   servidorVivo: false,
   esLocal: false,
   faseSeleccionadaResumen: null,
@@ -44,6 +45,23 @@ const state = {
     horas_servidor: null,
     zona_servidor: null,
     vistaPreviaTipo: 'DIARIO',
+  },
+  errores: {
+    cargado: false,
+    cargando: false,
+    disponible: false,
+    versionPendiente: false,
+    error: null,
+    datos: null,
+    alcance: 'todas', // 'todas' | 'empresa'
+    dias: 14,
+    dia: '',
+    incluirPruebas: true,
+    busquedaPersona: '',
+    filtroCategoria: 'todas',
+    iaCargando: null,
+    iaResultados: {},
+    iaErrores: {},
   },
 };
 
@@ -495,12 +513,21 @@ function renderChrome() {
   });
 
   // Tabs
+  const errDatos = obtenerDatosErroresActivos();
+  const totalErrTab = errDatos?.resumen?.totalErrores;
+  const hayFriccionAlta = (errDatos?.porPersona || []).some((p) => p.nivelFriccion === 'alto');
+  const puedeVerErrores = !state.exclusivoCliente && (!state.accesoUsuarios || state.esSuperadminPortal || state.esAdminPortal);
   const tabs = [
     { id: 'resumen', ico: '📊', label: 'Resumen' },
     { id: 'flujo', ico: '🗺️', label: 'Implementación', cnt: `${m.doneTareas}/${m.totalTareas}` },
     { id: 'uso', ico: '📈', label: 'Uso y Adopción', cnt: `${m.indiceUso}%`, alert: m.semaforoUso.clase === 'danger' },
     { id: 'salud', ico: '⚡', label: 'Salud y Bloqueos', cnt: m.bloqueosAbiertos.length ? `${m.bloqueosAbiertos.length}` : '0', alert: m.bloqueosAlta > 0 },
   ];
+  if (puedeVerErrores) {
+    tabs.push({ id: 'errores', ico: '🛡️', label: 'Errores por Usuario', cnt: totalErrTab !== undefined ? fmtNum(totalErrTab) : undefined, alert: hayFriccionAlta && totalErrTab > 0 });
+  } else if (state.tab === 'errores') {
+    state.tab = 'resumen';
+  }
   if (!state.exclusivoCliente && (!state.accesoUsuarios || state.data.empresas.length > 1)) {
     tabs.push({ id: 'portafolio', ico: '🏢', label: 'Empresas', cnt: `${state.data.empresas.length}` });
   } else if (state.tab === 'portafolio') {
@@ -682,7 +709,9 @@ function bindPortalAccesoEvents() {
       state.empresaId = lista[0].id;
       state.autenticadoPortal = true;
       state.esSuperadminPortal = !!json.esSuperadmin;
+      state.esAdminPortal = !!json.esAdmin || !!json.esSuperadmin;
       state.gpMensajes.cargado = false;
+      aplicarErroresDesdeSync(json.erroresUsuarios);
       state.modo = 'cliente';
       state.tab = lista.length > 1 ? 'portafolio' : 'resumen';
       state.faseSeleccionadaResumen = null;
@@ -2225,7 +2254,9 @@ function abrirModalConectarServidor() {
       state.data.empresas = nuevasLista;
       state.data.fuenteReal = json.origen || url;
       state.esSuperadminPortal = !!json.esSuperadmin;
+      state.esAdminPortal = !!json.esAdmin || !!json.esSuperadmin;
       state.gpMensajes.cargado = false;
+      aplicarErroresDesdeSync(json.erroresUsuarios);
       state.empresaId = nuevasLista[0].id;
       state.faseSeleccionadaResumen = null;
       state.tab = 'portafolio';
@@ -2631,6 +2662,606 @@ function bindGpMensajesEvents() {
   });
 }
 
+/* ---------------- VISTA 7: ANÁLISIS DE ERRORES POR PERSONA ---------------- */
+const ERR_CAT_META = {
+  permisos: { label: 'Permisos (403)', clase: 'cat-permisos', color: '#d97706' },
+  validacion: { label: 'Validación (400)', clase: 'cat-validacion', color: '#2563eb' },
+  conflicto: { label: 'Conflictos (409)', clase: 'cat-conflicto', color: '#dc2626' },
+  inventario: { label: 'Inventario', clase: 'cat-inventario', color: '#0891b2' },
+  configuracion: { label: 'Configuración', clase: 'cat-configuracion', color: '#7c3aed' },
+  ia: { label: 'Servicio IA', clase: 'cat-ia', color: '#64748b' },
+};
+
+function aplicarErroresDesdeSync(payload) {
+  state.errores.iaResultados = {};
+  state.errores.iaErrores = {};
+  state.errores.iaCargando = null;
+  state.errores.error = null;
+  if (!payload) {
+    state.errores.cargado = false;
+    state.errores.disponible = false;
+    state.errores.versionPendiente = false;
+    state.errores.datos = null;
+    return;
+  }
+  state.errores.cargado = true;
+  state.errores.disponible = !!payload.disponible;
+  state.errores.versionPendiente = !!payload.versionPendiente;
+  state.errores.datos = payload.disponible ? payload : null;
+  state.errores.dias = Number(payload.filtros?.dias || 14);
+  state.errores.dia = payload.filtros?.dia || '';
+  state.errores.incluirPruebas = payload.filtros?.incluir_pruebas !== false;
+}
+
+function obtenerDatosErroresActivos() {
+  if (state.errores.datos) return state.errores.datos;
+  if (!state.data.fuenteReal) return crearDemoErroresUsuarios();
+  return null;
+}
+
+async function cargarErroresUsuarios(emp) {
+  if (!state.servidorVivo) return;
+  if (state.errores.cargando) return;
+  state.errores.cargando = true;
+  state.errores.error = null;
+  render();
+  try {
+    const qs = new URLSearchParams();
+    if (state.errores.dia) qs.set('dia', state.errores.dia);
+    else qs.set('dias', String(state.errores.dias || 14));
+    if (state.errores.alcance === 'empresa' && emp?.codigo) qs.set('empresa', emp.codigo);
+    qs.set('incluir_pruebas', state.errores.incluirPruebas ? '1' : '0');
+    const res = await fetch(`/api/errores-usuarios?${qs.toString()}`, { cache: 'no-store' });
+    const json = await leerJsonSeguro(res);
+    if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+    state.errores.cargado = true;
+    state.errores.disponible = !!json.disponible;
+    state.errores.versionPendiente = !!json.versionPendiente;
+    state.errores.datos = json.disponible ? json : null;
+    state.errores.iaResultados = {};
+    state.errores.iaErrores = {};
+  } catch (err) {
+    state.errores.cargado = true;
+    state.errores.error = mensajeErrorRed(err);
+  } finally {
+    state.errores.cargando = false;
+    render();
+  }
+}
+
+async function solicitarInterpretacionIA(emp, usuario = null) {
+  const clave = usuario || 'general';
+  if (state.errores.iaCargando) return;
+  state.errores.iaCargando = clave;
+  delete state.errores.iaErrores[clave];
+  render();
+  try {
+    const payload = {
+      dias: state.errores.dia ? undefined : (state.errores.dias || 14),
+      dia: state.errores.dia || undefined,
+      empresa: state.errores.alcance === 'empresa' && emp?.codigo ? emp.codigo : undefined,
+      incluir_pruebas: state.errores.incluirPruebas ? '1' : '0',
+      usuario: usuario || undefined,
+    };
+    const res = await fetch('/api/errores-usuarios/interpretar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const json = await leerJsonSeguro(res);
+    if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+    state.errores.iaResultados[clave] = json.interpretacion;
+    toast(usuario ? `✓ Diagnóstico IA generado para ${usuario}` : '✓ Interpretación IA del reporte generada');
+  } catch (err) {
+    state.errores.iaErrores[clave] = mensajeErrorRed(err);
+    toast(mensajeErrorRed(err));
+  } finally {
+    state.errores.iaCargando = null;
+    render();
+  }
+}
+
+function renderGraficoErroresDiario(serie = []) {
+  if (!serie.length) {
+    return `<div class="err-empty-chart">Sin eventos diarios en el período seleccionado.</div>`;
+  }
+  const W = 540, H = 190, pL = 38, pR = 14, pT = 16, pB = 30;
+  const maxVal = Math.max(...serie.map((d) => Number(d.total || 0)), 1);
+  const innerW = W - pL - pR;
+  const innerH = H - pT - pB;
+  const slot = innerW / serie.length;
+  const barW = Math.max(8, Math.min(28, slot * 0.62));
+  const yOf = (v) => pT + innerH - (v / maxVal) * innerH;
+
+  const gridLines = [0, 0.5, 1].map((f) => {
+    const val = Math.round(maxVal * f);
+    const y = yOf(val);
+    return `<line x1="${pL}" x2="${W - pR}" y1="${y}" y2="${y}" stroke="var(--line)" stroke-dasharray="${f === 0 ? '' : '3 3'}"/>
+      <text x="${pL - 6}" y="${y + 4}" text-anchor="end" font-size="10.5" fill="var(--muted)">${val}</text>`;
+  }).join('');
+
+  const bars = serie.map((d, i) => {
+    const cx = pL + slot * i + slot / 2;
+    const x = cx - barW / 2;
+    const perm = Number(d.permisos || 0);
+    const cfg = Number(d.configuracion || 0);
+    const op = Math.max(0, Number(d.total || 0) - perm - cfg);
+    const hOp = (op / maxVal) * innerH;
+    const hCfg = (cfg / maxVal) * innerH;
+    const hPerm = (perm / maxVal) * innerH;
+    const yOp = pT + innerH - hOp;
+    const yCfg = yOp - hCfg;
+    const yPerm = yCfg - hPerm;
+    const lbl = `${String(d.dia).slice(8, 10)}/${String(d.dia).slice(5, 7)}`;
+    const showLbl = serie.length <= 10 || i === 0 || i === serie.length - 1 || i % Math.ceil(serie.length / 7) === 0;
+    const tip = `${lbl}: ${d.total} total (${op} operativos, ${perm} permisos 403, ${cfg} configuración) · ${d.personas} persona(s)`;
+    return `<g>
+      <title>${esc(tip)}</title>
+      ${hOp > 0 ? `<rect x="${x}" y="${yOp}" width="${barW}" height="${hOp}" rx="3" fill="#2563eb"/>` : ''}
+      ${hCfg > 0 ? `<rect x="${x}" y="${yCfg}" width="${barW}" height="${hCfg}" rx="2" fill="#7c3aed"/>` : ''}
+      ${hPerm > 0 ? `<rect x="${x}" y="${yPerm}" width="${barW}" height="${hPerm}" rx="3" fill="#d97706"/>` : ''}
+      ${showLbl ? `<text x="${cx}" y="${H - 10}" text-anchor="middle" font-size="10.5" fill="var(--muted)">${esc(lbl)}</text>` : ''}
+    </g>`;
+  }).join('');
+
+  return `
+    <div class="err-legend">
+      <span><i style="background:#2563eb"></i>Operativos (validaciones / conflictos / stock)</span>
+      <span><i style="background:#d97706"></i>Permisos / roles (403)</span>
+      <span><i style="background:#7c3aed"></i>Configuración pendiente</span>
+    </div>
+    <svg viewBox="0 0 ${W} ${H}" class="err-chart-svg" role="img" aria-label="Evolución diaria de mensajes de error">
+      ${gridLines}${bars}
+    </svg>`;
+}
+
+function renderBloqueIAErrores(res, titulo = 'Diagnóstico e interpretación del Analista IA') {
+  if (!res) return '';
+  return `
+    <div class="err-ai-box">
+      <div class="err-ai-head">
+        <span class="pill ok">✦ Analista IA</span>
+        <strong>${esc(titulo)}</strong>
+      </div>
+      <p class="err-ai-diag">${esc(res.diagnostico || '')}</p>
+      ${Array.isArray(res.patrones_clave) && res.patrones_clave.length ? `
+        <div class="err-ai-sec">
+          <h4>Patrones clave detectados</h4>
+          <ul>${res.patrones_clave.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
+        </div>` : ''}
+      <div class="err-two-col">
+        <div class="err-sug-box user">
+          <h5>🎯 Plan para el usuario / equipo</h5>
+          <ul>${(res.plan_usuario || []).map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
+        </div>
+        <div class="err-sug-box admin">
+          <h5>🛠️ Ajustes para el administrador</h5>
+          <ul>${(res.plan_administrador || []).map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
+        </div>
+      </div>
+      ${res.impacto_esperado ? `<div class="err-ai-impact"><strong>Impacto esperado:</strong> ${esc(res.impacto_esperado)}</div>` : ''}
+    </div>`;
+}
+
+function renderBarraCategorias(cat = {}, total = 0) {
+  if (!total) return '';
+  const orden = ['permisos', 'validacion', 'conflicto', 'inventario', 'configuracion', 'ia'];
+  const segs = orden
+    .filter((k) => Number(cat[k] || 0) > 0)
+    .map((k) => {
+      const pct = Math.max(3, Math.round((Number(cat[k]) / total) * 100));
+      const meta = ERR_CAT_META[k];
+      return `<span class="err-seg" style="width:${pct}%;background:${meta.color}" title="${esc(`${meta.label}: ${cat[k]} (${pct}%)`)}"></span>`;
+    }).join('');
+  const chips = orden
+    .filter((k) => Number(cat[k] || 0) > 0)
+    .map((k) => {
+      const meta = ERR_CAT_META[k];
+      return `<span class="err-cat-pill ${meta.clase}">${esc(meta.label)}: <strong>${fmtNum(cat[k])}</strong></span>`;
+    }).join('');
+  return `<div class="err-bar-stack">${segs}</div><div class="err-cat-pills">${chips}</div>`;
+}
+
+function renderErrores(emp) {
+  const errSt = state.errores;
+  const datos = obtenerDatosErroresActivos();
+  const esDemo = !state.data.fuenteReal || !!datos?.esDemo;
+  const iaHabilitada = !esDemo && !!datos?.ia_disponible && state.servidorVivo;
+
+  const aviso = errSt.cargando
+    ? `<div class="consultor-ribbon">⏳ Consultando reporte diario de mensajes de error en GesPro…</div>`
+    : errSt.error
+      ? `<div class="demo-banner"><div><strong>Conexión requerida</strong> · ${esc(errSt.error)}</div><button type="button" class="btn sm ok" data-action="conectar-gespro">🔌 Conectar con GesPro</button></div>`
+      : errSt.versionPendiente
+        ? `<div class="demo-banner"><div><strong>Actualización v5.21.0 requerida en el servidor ERP</strong> · Tu servidor GesPro todavía no incluye el endpoint <code>/api/config/errores-usuarios</code>. Al desplegar la v5.21.0, aquí aparecerá en vivo el desglose por persona del reporte diario.</div><button type="button" class="btn sm" id="btnRecargarErrores">↻ Reintentar</button></div>`
+        : esDemo
+          ? `<div class="demo-banner"><div><strong>Vista de demostración</strong> · Estás viendo un análisis de ejemplo del reporte diario <em>«Resumen del mensaje(s) de error en 2 empresa(s)»</em>. Conecta con tu servidor GesPro para ver tus usuarios y errores reales en vivo.</div>${state.servidorVivo ? `<button type="button" class="btn sm ok" data-action="conectar-gespro">🔌 Conectar GesPro</button>` : ''}</div>`
+          : '';
+
+  if (!datos) {
+    return `${aviso}<div class="card" style="text-align:center;padding:38px 20px"><h2>Sin datos cargados todavía</h2><p style="color:var(--muted)">Conecta con tu servidor GesPro Administrativo para analizar el reporte diario de errores por persona.</p>${state.servidorVivo ? `<button type="button" class="btn ok" data-action="conectar-gespro">🔌 Conectar con GesPro</button>` : ''}</div>`;
+  }
+
+  const res = datos.resumen || {};
+  const porCat = res.porCategoria || {};
+  const total = Number(res.totalErrores || 0);
+  const operativos = Number(porCat.validacion || 0) + Number(porCat.conflicto || 0) + Number(porCat.inventario || 0);
+  const eliminablesAdmin = Number(porCat.permisos || 0) + Number(porCat.configuracion || 0);
+  const pctEliminableAdmin = total ? Math.round((eliminablesAdmin / total) * 100) : 0;
+
+  const filtroCat = errSt.filtroCategoria || 'todas';
+  const busq = (errSt.busquedaPersona || '').trim().toLowerCase();
+
+  let personasFiltradas = (datos.porPersona || []).filter((p) => {
+    if (busq) {
+      const hay = `${p.nombre} ${p.usuario} ${(p.roles || []).join(' ')} ${(p.empresas || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(busq)) return false;
+    }
+    if (filtroCat !== 'todas') {
+      if (!(Number(p.porCategoria?.[filtroCat] || 0) > 0)) return false;
+    }
+    if (esDemo && errSt.alcance === 'empresa' && emp?.codigo) {
+      if (!(p.empresas || []).includes(emp.codigo)) return false;
+    }
+    return true;
+  });
+
+  const frecuentesFiltrados = (datos.erroresFrecuentes || []).filter((e) => {
+    if (filtroCat !== 'todas' && e.categoria !== filtroCat) return false;
+    return true;
+  });
+
+  const altoCount = (datos.porPersona || []).filter((p) => p.nivelFriccion === 'alto').length;
+  const diasDisp = datos.dias_disponibles || [];
+  const iaGenRes = errSt.iaResultados.general || null;
+  const iaGenErr = errSt.iaErrores.general || null;
+
+  return `
+    ${aviso}
+
+    <section class="exec-hero" style="margin-bottom:18px">
+      <div>
+        <div class="hero-kicker">
+          <span class="code-tag">REPORTE DIARIO DE ERRORES</span>
+          <span>ANÁLISIS SEPARADO POR PERSONA · INTERPRETACIÓN Y PLAN DE REDUCCIÓN</span>
+        </div>
+        <h1>${esc(datos.titulo || 'Análisis de mensajes de error por persona')}</h1>
+        <p style="margin:6px 0 0;color:#cde1f7;font-size:14.5px;max-width:680px">
+          Convierte el reporte diario <em>«Resumen del mensaje(s) de error»</em> en diagnóstico operativo accionable: identifica <strong>quién</strong> tropieza, <strong>cuáles errores se repiten más</strong>, por qué ocurren y <strong>qué hacer</strong> (capacitación vs. permisos/parámetros) para reducirlos.
+        </p>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;align-items:stretch;min-width:230px">
+        ${iaHabilitada ? `
+          <button type="button" class="btn sky sm" id="btnInterpretarGlobalIA" ${errSt.iaCargando ? 'disabled' : ''}>
+            ${errSt.iaCargando === 'general' ? '⏳ Analizando con IA…' : '✦ Interpretar reporte con IA'}
+          </button>` : ''}
+        ${state.servidorVivo && !esDemo ? `
+          <button type="button" class="btn ghost-dark sm" id="btnRecargarErrores" ${errSt.cargando ? 'disabled' : ''}>↻ Actualizar datos en vivo</button>` : ''}
+        <div style="font-size:12px;color:#b8d4f2;text-align:center">
+          ${res.primerDia && res.ultimoDia ? `Período: <strong>${esc(fmtFecha(res.primerDia))}</strong> al <strong>${esc(fmtFecha(res.ultimoDia))}</strong>` : 'Sin eventos registrados en esta ventana'}
+        </div>
+      </div>
+    </section>
+
+    <section class="card err-toolbar" style="margin-bottom:18px">
+      <div class="err-toolbar-row">
+        <div class="err-filter-group">
+          <span class="err-lbl">Alcance</span>
+          <div class="chips-inline">
+            <button type="button" class="chip ${errSt.alcance === 'todas' ? 'active' : ''}" data-err-alcance="todas">🏢 Todas las empresas</button>
+            <button type="button" class="chip ${errSt.alcance === 'empresa' ? 'active' : ''}" data-err-alcance="empresa">🎯 Sólo ${esc(emp?.codigo || 'esta empresa')}</button>
+          </div>
+        </div>
+
+        <div class="err-filter-group">
+          <span class="err-lbl">Ventana</span>
+          <div class="chips-inline">
+            ${[1, 7, 14, 30].map((n) => `
+              <button type="button" class="chip ${!errSt.dia && Number(errSt.dias) === n ? 'active' : ''}" data-err-dias="${n}">
+                ${n === 1 ? 'Hoy' : `${n} días`}
+              </button>`).join('')}
+          </div>
+        </div>
+
+        <div class="err-filter-group">
+          <label class="err-lbl" for="selDiaErrores">Reporte diario exacto</label>
+          <select id="selDiaErrores" class="err-select">
+            <option value="">Rango de ${Number(errSt.dias || 14)} día(s)</option>
+            ${diasDisp.map((d) => `<option value="${esc(d.dia)}" ${errSt.dia === d.dia ? 'selected' : ''}>${esc(fmtFecha(d.dia))} · ${fmtNum(d.total)} err · ${d.empresas} emp</option>`).join('')}
+          </select>
+        </div>
+
+        <label class="err-check">
+          <input type="checkbox" id="chkIncluirTestErr" ${errSt.incluirPruebas ? 'checked' : ''}>
+          <span>Incluir copias <code>-TEST</code></span>
+        </label>
+      </div>
+
+      <div class="err-toolbar-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+        <div class="chips-inline">
+          ${[
+            ['todas', 'Todas las categorías'],
+            ['permisos', '🔒 Permisos (403)'],
+            ['validacion', '📝 Validaciones (400)'],
+            ['conflicto', '⚖️ Conflictos (409)'],
+            ['inventario', '📦 Stock/Inventario'],
+            ['configuracion', '⚙️ Configuración'],
+          ].map(([k, lbl]) => `<button type="button" class="chip ${filtroCat === k ? 'active' : ''}" data-err-cat="${k}">${lbl}</button>`).join('')}
+        </div>
+        <input type="search" id="inpBuscarPersonaErr" class="err-search" value="${esc(errSt.busquedaPersona || '')}" placeholder="Buscar persona, usuario o rol…">
+      </div>
+    </section>
+
+    <section class="err-kpis" style="margin-bottom:18px">
+      <div class="kpi-card">
+        <div class="kpi-lbl">Total mensajes de error</div>
+        <div class="kpi-val">${fmtNum(total)}</div>
+        <div class="kpi-sub">${fmtNum(operativos)} operativos · ${fmtNum(porCat.permisos || 0)} permisos (403)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">Personas con incidentes</div>
+        <div class="kpi-val">${fmtNum(res.personasAfectadas || 0)}</div>
+        <div class="kpi-sub">${altoCount > 0 ? `<span class="pill danger" style="font-size:11px">${altoCount} con fricción alta</span>` : 'Sin usuarios en fricción alta'} · ${fmtNum(res.empresasAfectadas || 0)} empresa(s)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">Error más frecuente</div>
+        <div class="kpi-val" style="font-size:16px;line-height:1.25">${esc(res.errorMasFrecuente?.titulo || 'Sin errores')}</div>
+        <div class="kpi-sub">${res.errorMasFrecuente ? `<strong>${fmtNum(res.errorMasFrecuente.veces)} veces</strong> (${res.errorMasFrecuente.pct}%) · ${esc(res.errorMasFrecuente.pantalla)}` : 'Operación limpia'}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">Reducción rápida (Admin)</div>
+        <div class="kpi-val">${pctEliminableAdmin}%</div>
+        <div class="kpi-sub">${fmtNum(eliminablesAdmin)} avisos son permisos o parámetros configurables</div>
+      </div>
+    </section>
+
+    ${iaGenErr ? `<div class="demo-banner" style="margin-bottom:18px"><div><strong>No se pudo completar el análisis IA:</strong> ${esc(iaGenErr)}</div></div>` : ''}
+    ${iaGenRes ? `<section style="margin-bottom:18px">${renderBloqueIAErrores(iaGenRes, 'Interpretación ejecutiva y plan de reducción (IA)')}</section>` : ''}
+
+    <section class="grid-2" style="margin-bottom:18px">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Evolución diaria de errores</h2>
+            <p>Permite medir si los avisos bajan tras ajustar permisos, parámetros y reforzar al equipo.</p>
+          </div>
+        </div>
+        ${renderGraficoErroresDiario(datos.serieDiaria || [])}
+        ${(datos.empresas || []).length > 1 ? `
+          <div class="err-emp-strip">
+            ${(datos.empresas || []).map((e) => `
+              <div class="err-emp-chip">
+                <strong>${esc(e.nombre)}</strong>
+                <span>${esc(e.codigo)} · <strong>${fmtNum(e.total)}</strong> err · ${e.personas} persona(s)</span>
+              </div>`).join('')}
+          </div>` : ''}
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Plan de acción priorizado</h2>
+            <p>Qué hacer primero para lograr la mayor reducción de errores con menor esfuerzo.</p>
+          </div>
+        </div>
+        <div class="err-rec-list">
+          ${(datos.recomendacionesGlobales || []).length
+            ? (datos.recomendacionesGlobales || []).map((r) => `
+                <div class="err-rec-item prio-${esc(r.prioridad || 'media')}">
+                  <div class="err-rec-top">
+                    <span class="pill ${r.prioridad === 'alta' ? 'danger' : 'warn'}">${r.prioridad === 'alta' ? 'Prioridad alta' : 'Prioridad media'}</span>
+                    <span class="pill neutral">${esc(r.tipo)}</span>
+                  </div>
+                  <h4>${esc(r.titulo)}</h4>
+                  <p>${esc(r.detalle)}</p>
+                </div>`).join('')
+            : `<p style="color:var(--muted)">Excelente: no hay alertas de error relevantes en el período seleccionado.</p>`}
+        </div>
+      </div>
+    </section>
+
+    <section class="card" style="margin-bottom:18px">
+      <div class="card-head">
+        <div>
+          <h2>Errores más frecuentes (Top causas agrupadas)</h2>
+          <p>Los mensajes similares se agrupan por causa real (ignorando montos o códigos de producto) para ver qué frena más al equipo.</p>
+        </div>
+        <span class="pill neutral">${frecuentesFiltrados.length} patrón(es)</span>
+      </div>
+      ${frecuentesFiltrados.length ? `
+        <div class="err-freq-list">
+          ${frecuentesFiltrados.slice(0, 10).map((e, idx) => {
+            const meta = ERR_CAT_META[e.categoria] || ERR_CAT_META.validacion;
+            return `
+              <details class="err-freq-item" ${idx < 2 ? 'open' : ''}>
+                <summary>
+                  <span class="err-rank">#${idx + 1}</span>
+                  <div class="err-freq-main">
+                    <strong>${esc(e.titulo)}</strong>
+                    <span class="err-freq-sub">${esc(e.pantalla)} · ${e.personas.length} persona(s): ${esc(e.personas.join(', '))}</span>
+                  </div>
+                  <span class="err-cat-pill ${meta.clase}">${esc(meta.label)}</span>
+                  <div class="err-freq-num">
+                    <strong>${fmtNum(e.veces)}</strong>
+                    <span>${e.pct}%</span>
+                  </div>
+                </summary>
+                <div class="err-freq-detail">
+                  <p><strong>Qué significa:</strong> ${esc(e.explicacion)}</p>
+                  <div class="err-two-col">
+                    <div class="err-sug-box user">
+                      <h5>🎯 Cómo evitarlo (Usuario)</h5>
+                      <p>${esc(e.sugerenciaUsuario)}</p>
+                    </div>
+                    <div class="err-sug-box admin">
+                      <h5>🛠️ Qué revisar (Administrador)</h5>
+                      <p>${esc(e.sugerenciaAdmin)}</p>
+                    </div>
+                  </div>
+                  ${e.ejemplos?.length ? `<div class="err-sample">Ejemplo registrado: <code>${esc(e.ejemplos[0])}</code></div>` : ''}
+                </div>
+              </details>`;
+          }).join('')}
+        </div>` : `<p style="color:var(--muted)">Sin errores que coincidan con el filtro de categoría.</p>`}
+    </section>
+
+    <section>
+      <div class="card-head" style="margin-bottom:12px">
+        <div>
+          <h2 style="margin:0;font-size:19px">Análisis separado por persona (${personasFiltradas.length})</h2>
+          <p style="margin:3px 0 0;color:var(--muted);font-size:13.5px">Diagnóstico individual de cada usuario: sus errores más frecuentes, interpretación automática y acciones recomendadas para acompañarlo.</p>
+        </div>
+      </div>
+
+      ${personasFiltradas.length ? `
+        <div class="err-people-grid">
+          ${personasFiltradas.map((p) => {
+            const friccion = p.nivelFriccion === 'alto'
+              ? { cls: 'danger', txt: 'Fricción alta · Prioritario' }
+              : p.nivelFriccion === 'medio'
+                ? { cls: 'warn', txt: 'Requiere refuerzo' }
+                : { cls: 'ok', txt: 'Bajo control' };
+            const iaPers = errSt.iaResultados[p.usuario] || null;
+            const iaPersErr = errSt.iaErrores[p.usuario] || null;
+            return `
+              <article class="card err-person-card friccion-${esc(p.nivelFriccion)}">
+                <div class="err-person-head">
+                  <div class="err-person-id">
+                    <div class="avatar">${esc(iniciales(p.nombre))}</div>
+                    <div>
+                      <h3>${esc(p.nombre)} <span class="err-uname">@${esc(p.usuario)}</span></h3>
+                      <div class="err-person-meta">
+                        ${(p.roles || []).length ? (p.roles || []).map((r) => `<span class="pill neutral">${esc(r)}</span>`).join('') : '<span class="pill neutral">usuario</span>'}
+                        ${(p.empresas || []).map((c) => `<span class="code-tag">${esc(c)}</span>`).join('')}
+                        <span>· ${p.diasActivos} día(s) con avisos</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="err-person-right">
+                    <span class="pill ${friccion.cls}">${friccion.txt}</span>
+                    <div class="err-person-total"><strong>${fmtNum(p.total)}</strong><span>errores (${p.pctDelTotal}%)</span></div>
+                    ${iaHabilitada ? `
+                      <button type="button" class="btn xs sky" data-err-ia-persona="${esc(p.usuario)}" ${errSt.iaCargando ? 'disabled' : ''}>
+                        ${errSt.iaCargando === p.usuario ? '⏳ Analizando…' : '✦ Plan IA'}
+                      </button>` : ''}
+                  </div>
+                </div>
+
+                ${renderBarraCategorias(p.porCategoria, p.total)}
+
+                <div class="err-interp-box">
+                  <strong>💡 Interpretación:</strong> ${esc(p.interpretacion)}
+                  ${p.tieneEstimacionCompartida ? `<div class="err-nota-est">Nota: incluye registros históricos previos a v5.21 compartidos entre varios usuarios en la misma causa.</div>` : ''}
+                </div>
+
+                <div class="err-person-top">
+                  <h4>Errores más frecuentes de ${esc(p.nombre)}</h4>
+                  <div class="err-mini-list">
+                    ${(p.topErrores || []).slice(0, 5).map((e) => {
+                      const meta = ERR_CAT_META[e.categoria] || ERR_CAT_META.validacion;
+                      return `
+                        <div class="err-mini-row">
+                          <div class="err-mini-txt">
+                            <strong>${esc(e.titulo)}</strong>
+                            <span>${esc(e.pantalla)}${e.ejemplos?.[0] ? ` · «${esc(e.ejemplos[0].slice(0, 90))}${e.ejemplos[0].length > 90 ? '…' : ''}»` : ''}</span>
+                          </div>
+                          <span class="err-cat-pill ${meta.clase}">${esc(meta.label)}</span>
+                          <span class="err-mini-cnt"><strong>${fmtNum(e.veces)}</strong> (${e.pct}%)</span>
+                        </div>`;
+                    }).join('')}
+                  </div>
+                </div>
+
+                <div class="err-two-col">
+                  <div class="err-sug-box user">
+                    <h5>🎯 Qué trabajar con ${esc(p.nombre.split(' ')[0])}</h5>
+                    <ul>
+                      ${(p.sugerenciasUsuario || []).map((s) => `<li>${esc(s)}</li>`).join('')}
+                    </ul>
+                    <a href="${ACADEMIA_URL}" target="_blank" rel="noopener" class="err-acad-link">🎓 Ver guías en Academia GesPro →</a>
+                  </div>
+                  <div class="err-sug-box admin">
+                    <h5>🛠️ Qué revisar como administrador</h5>
+                    <ul>
+                      ${(p.sugerenciasAdmin || []).map((s) => `<li>${esc(s)}</li>`).join('')}
+                    </ul>
+                  </div>
+                </div>
+
+                ${iaPersErr ? `<div class="err-nota-err">No se pudo generar el plan IA: ${esc(iaPersErr)}</div>` : ''}
+                ${iaPers ? renderBloqueIAErrores(iaPers, `Plan personalizado de acompañamiento para ${p.nombre}`) : ''}
+              </article>`;
+          }).join('')}
+        </div>` : `<div class="card" style="text-align:center;padding:28px"><p style="color:var(--muted);margin:0">Ninguna persona coincide con los filtros seleccionados.</p></div>`}
+    </section>
+  `;
+}
+
+function bindErroresEvents(emp) {
+  const app = document.getElementById('app');
+  const recargarSiVivo = () => {
+    if (state.servidorVivo && state.data.fuenteReal) void cargarErroresUsuarios(emp);
+    else render();
+  };
+
+  document.getElementById('btnRecargarErrores')?.addEventListener('click', () => {
+    void cargarErroresUsuarios(emp);
+  });
+
+  document.getElementById('btnInterpretarGlobalIA')?.addEventListener('click', () => {
+    void solicitarInterpretacionIA(emp, null);
+  });
+
+  app.querySelectorAll('[data-err-ia-persona]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void solicitarInterpretacionIA(emp, btn.dataset.errIaPersona);
+    });
+  });
+
+  app.querySelectorAll('[data-err-alcance]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.errores.alcance = btn.dataset.errAlcance;
+      recargarSiVivo();
+    });
+  });
+
+  app.querySelectorAll('[data-err-dias]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.errores.dia = '';
+      state.errores.dias = Number(btn.dataset.errDias || 14);
+      recargarSiVivo();
+    });
+  });
+
+  document.getElementById('selDiaErrores')?.addEventListener('change', (e) => {
+    state.errores.dia = e.target.value || '';
+    recargarSiVivo();
+  });
+
+  document.getElementById('chkIncluirTestErr')?.addEventListener('change', (e) => {
+    state.errores.incluirPruebas = !!e.target.checked;
+    recargarSiVivo();
+  });
+
+  app.querySelectorAll('[data-err-cat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.errores.filtroCategoria = btn.dataset.errCat;
+      render();
+    });
+  });
+
+  const inp = document.getElementById('inpBuscarPersonaErr');
+  if (inp) {
+    inp.addEventListener('input', (e) => {
+      state.errores.busquedaPersona = e.target.value;
+      const pos = e.target.selectionStart;
+      render();
+      const nuevo = document.getElementById('inpBuscarPersonaErr');
+      if (nuevo) { nuevo.focus(); try { nuevo.setSelectionRange(pos, pos); } catch {} }
+    });
+  }
+}
+
 /* ---------------- Render Principal & Delegación de Eventos ---------------- */
 function render() {
   renderChrome();
@@ -2650,6 +3281,13 @@ function render() {
   else if (state.tab === 'flujo') app.innerHTML = renderFlujo(emp, m);
   else if (state.tab === 'uso') app.innerHTML = renderUso(emp, m);
   else if (state.tab === 'salud') app.innerHTML = renderSalud(emp, m);
+  else if (state.tab === 'errores') {
+    app.innerHTML = renderErrores(emp);
+    bindErroresEvents(emp);
+    if (state.servidorVivo && state.data.fuenteReal && !state.errores.cargado && !state.errores.cargando) {
+      void cargarErroresUsuarios(emp);
+    }
+  }
   else if (state.tab === 'portafolio') app.innerHTML = renderPortafolio(emp);
   else if (state.tab === 'gpmensajes') {
     app.innerHTML = renderGpMensajes();
