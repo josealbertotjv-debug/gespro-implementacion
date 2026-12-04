@@ -233,27 +233,42 @@ const TODOS_MODULOS = [
 ];
 
 function parseFechaUtc(str) {
-  if (!str) return null;
+  if (str == null || str === '') return null;
+  if (typeof str === 'number') return Number.isFinite(str) && str > 0 ? str : null;
   const s = String(str).trim();
+  if (!s) return null;
   const iso = s.includes('T') ? s : s.replace(' ', 'T') + (/[Zz]|[+-]\d{2}:?\d{2}$/.test(s) ? '' : 'Z');
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : null;
 }
 
-function textoRelativo(ms) {
+function masRecienteMs(...valores) {
+  let max = 0;
+  for (const v of valores) {
+    const ms = parseFechaUtc(v);
+    if (ms && ms > max) max = ms;
+  }
+  return max || null;
+}
+
+function normUsuario(s) {
+  return String(s || '').trim().toLowerCase();
+}
+
+function textoRelativo(ms, ahora = Date.now()) {
   if (!ms) return 'Sin actividad registrada';
-  const diffMin = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  const diffMin = Math.max(0, Math.floor((ahora - ms) / 60000));
   if (diffMin < 2) return 'Hace instantes';
   if (diffMin < 60) return `Hace ${diffMin} min`;
-  const diffH = Math.round(diffMin / 60);
+  const diffH = Math.floor(diffMin / 60);
   if (diffH < 24) return `Hace ${diffH} h`;
-  const diffD = Math.round(diffH / 24);
+  const diffD = Math.floor(diffH / 24);
   if (diffD === 1) return 'Ayer';
   if (diffD <= 45) return `Hace ${diffD} días`;
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-function construirTelemetriaEmpresa({ emp, prueba, diag, auditoria, usuarios, bcv, puenteSeniat, latenciaMs }) {
+function construirTelemetriaEmpresa({ emp, prueba, diag, auditoria, usuarios, accesosPorUsuario, bcv, puenteSeniat, latenciaMs }) {
   const ahora = Date.now();
   const d7 = ahora - 7 * 86400_000;
   const d15 = ahora - 15 * 86400_000;
@@ -279,7 +294,7 @@ function construirTelemetriaEmpresa({ emp, prueba, diag, auditoria, usuarios, bc
   for (const row of logs) {
     const ms = parseFechaUtc(row.fecha);
     const modId = MAPA_MODULO[row.modulo];
-    const uname = row.usuario || '';
+    const uname = normUsuario(row.usuario);
 
     if (uname) {
       if (!userLogs.has(uname)) userLogs.set(uname, { ops7: 0, ops30: 0, ultimoMs: null });
@@ -313,28 +328,33 @@ function construirTelemetriaEmpresa({ emp, prueba, diag, auditoria, usuarios, bc
     }
   }
 
-  const listaUsuarios = (Array.isArray(usuarios) ? usuarios : []).filter((u) => u.activo !== 0);
+  const listaUsuarios = (Array.isArray(usuarios) ? usuarios : []).filter((u) => Number(u.activo) !== 0);
   const usuariosCon2fa = listaUsuarios.filter((u) => u.dos_pasos || u.totp_activo).length;
   const adopcion2fa = listaUsuarios.length ? Math.round((usuariosCon2fa / listaUsuarios.length) * 100) : 0;
 
   const usuariosMapeados = listaUsuarios.map((u) => {
-    const ul = userLogs.get(u.usuario) || { ops7: 0, ops30: 0, ultimoMs: null };
-    const accMs = Math.max(parseFechaUtc(u.ultimo_acceso) || 0, ul.ultimoMs || 0) || null;
-    const diasSinEntrar = accMs ? (ahora - accMs) / 86400_000 : 999;
+    const unameKey = normUsuario(u.usuario);
+    const ul = userLogs.get(unameKey) || { ops7: 0, ops30: 0, ultimoMs: null };
+    const evAcc = accesosPorUsuario?.get(unameKey) || { ultimoMs: null, accesos7d: 0, accesos30d: 0 };
+    const accMs = masRecienteMs(u.ultimo_acceso, u.ultima_actividad, ul.ultimoMs, evAcc.ultimoMs);
+    const diasSinEntrar = accMs ? Math.max(0, (ahora - accMs) / 86400_000) : 999;
     let estado = 'inactivo';
     if (ul.ops30 >= 25 || (ul.ops7 >= 5 && diasSinEntrar <= 4)) estado = 'campeon';
-    else if (diasSinEntrar <= 7 || ul.ops7 > 0) estado = 'activo';
-    else if (diasSinEntrar <= 21 || ul.ops30 > 0) estado = 'refuerzo';
+    else if (diasSinEntrar <= 7 || ul.ops7 > 0 || evAcc.accesos7d > 0) estado = 'activo';
+    else if (diasSinEntrar <= 21 || ul.ops30 > 0 || evAcc.accesos30d > 0) estado = 'refuerzo';
 
     const rolesTxt = Array.isArray(u.roles) && u.roles.length ? u.roles.join(', ') : (u.rol || 'consulta');
     return {
+      usuario: u.usuario || null,
       nombre: u.nombre || u.usuario,
       area: u.email ? `${rolesTxt} · ${u.email}` : rolesTxt,
       rol: u.rol || (Array.isArray(u.roles) ? u.roles[0] : 'consulta'),
-      sesionesSemana: ul.ops7 > 0 ? ul.ops7 : (diasSinEntrar <= 7 ? 1 : 0),
+      sesionesSemana: ul.ops7 > 0 ? ul.ops7 : (evAcc.accesos7d > 0 ? evAcc.accesos7d : (diasSinEntrar <= 7 ? 1 : 0)),
       operaciones30d: ul.ops30,
       academiaPct: estado === 'campeon' ? 95 : estado === 'activo' ? 75 : estado === 'refuerzo' ? 40 : 10,
-      ultimoAcceso: accMs ? textoRelativo(accMs) : 'Sin acceso registrado',
+      ultimoAcceso: accMs ? textoRelativo(accMs, ahora) : 'Sin acceso registrado',
+      ultimoAccesoMs: accMs,
+      ultimoAccesoIso: accMs ? new Date(accMs).toISOString() : null,
       estado,
     };
   });
@@ -623,10 +643,11 @@ async function sincronizarGesPro(req, res) {
     let mantenerSesionSuper = false;
 
     try {
-      const [empresasRaw, puenteSeniat, plataformaUsuarios, errUsuariosRes] = await Promise.all([
+      const [empresasRaw, puenteSeniat, plataformaUsuarios, eventosAccesoRaw, errUsuariosRes] = await Promise.all([
         apiGet(base, '/api/empresas?resumen=1', authHeaders),
         apiGet(base, '/api/seniat/puente', authHeaders),
         apiGet(base, '/api/plataforma/usuarios', authHeaders),
+        esSuperadmin ? apiGet(base, '/api/seguridad/eventos?evento=ACCESO&limite=2000', authHeaders) : Promise.resolve(null),
         esAdmin ? apiGetDetalle(base, '/api/config/errores-usuarios?dias=14&incluir_pruebas=1', authHeaders) : Promise.resolve(null),
       ]);
 
@@ -634,10 +655,35 @@ async function sincronizarGesPro(req, res) {
         return enviarJson(res, 502, { error: 'No se pudo obtener la lista de empresas desde GesPro' });
       }
 
+      const ahoraSync = Date.now();
+      const d7Sync = ahoraSync - 7 * 86400_000;
+      const d30Sync = ahoraSync - 30 * 86400_000;
+      const accesosPorUsuario = new Map();
+      if (Array.isArray(eventosAccesoRaw)) {
+        for (const ev of eventosAccesoRaw) {
+          const uname = normUsuario(ev.usuario);
+          const ms = parseFechaUtc(ev.fecha);
+          if (!uname || !ms) continue;
+          if (!accesosPorUsuario.has(uname)) accesosPorUsuario.set(uname, { ultimoMs: null, accesos7d: 0, accesos30d: 0 });
+          const st = accesosPorUsuario.get(uname);
+          if (!st.ultimoMs || ms > st.ultimoMs) st.ultimoMs = ms;
+          if (ms >= d7Sync) st.accesos7d++;
+          if (ms >= d30Sync) st.accesos30d++;
+        }
+      }
+
       const mapaUltAcceso = new Map();
+      const mapaUltAccesoPorUsuario = new Map();
       if (Array.isArray(plataformaUsuarios)) {
         for (const u of plataformaUsuarios) {
-          mapaUltAcceso.set(u.id, { ultimo_acceso: u.ultimo_acceso, totp_activo: u.totp_activo });
+          const info = {
+            ultimo_acceso: u.ultimo_acceso ?? null,
+            ultima_actividad: u.ultima_actividad ?? null,
+            totp_activo: u.totp_activo ?? u.dos_pasos,
+          };
+          if (u.id != null) mapaUltAcceso.set(Number(u.id), info);
+          const uk = normUsuario(u.usuario);
+          if (uk) mapaUltAccesoPorUsuario.set(uk, info);
         }
       }
 
@@ -653,12 +699,13 @@ async function sincronizarGesPro(req, res) {
         let diag = null;
         let auditoria = [];
         let bcv = null;
-        let usuarios = await apiGet(base, `/api/empresas/${emp.id}/usuarios`, authHeaders);
+        let usuariosEmpresa = await apiGet(base, `/api/empresas/${emp.id}/usuarios`, authHeaders);
+        let cfgUsr = null;
 
         if (emp.activa) {
           const sw = await apiPost(base, '/api/sesion/empresa', { empresa_id: emp.id }, authHeaders);
           if (sw.ok) {
-            const [d, aud, bcvRes, cfgUsr] = await Promise.all([
+            const [d, aud, bcvRes, cfgUsrRes] = await Promise.all([
               apiGet(base, '/api/infraestructura/diagnostico', authHeaders),
               apiGet(base, '/api/config/auditoria?limite=2000', authHeaders),
               apiGet(base, '/api/config/bcv', authHeaders),
@@ -667,14 +714,45 @@ async function sincronizarGesPro(req, res) {
             diag = d;
             if (Array.isArray(aud)) auditoria = aud;
             bcv = bcvRes;
-            if (Array.isArray(cfgUsr) && cfgUsr.length) usuarios = cfgUsr;
+            if (Array.isArray(cfgUsrRes) && cfgUsrRes.length) cfgUsr = cfgUsrRes;
           }
+        }
+
+        const mapaCfg = new Map();
+        if (Array.isArray(cfgUsr)) {
+          for (const u of cfgUsr) {
+            if (u.id != null) mapaCfg.set(Number(u.id), u);
+          }
+        }
+
+        let usuarios = Array.isArray(usuariosEmpresa) && usuariosEmpresa.length ? usuariosEmpresa : null;
+        if (!usuarios && Array.isArray(cfgUsr) && cfgUsr.length) {
+          const filtrados = cfgUsr.filter((u) => !Array.isArray(u.empresas) || u.empresas.some((e) => Number(e.empresa_id) === Number(emp.id)));
+          usuarios = filtrados.map((u) => {
+            const asig = Array.isArray(u.empresas) ? u.empresas.find((e) => Number(e.empresa_id) === Number(emp.id)) : null;
+            return asig ? { ...u, rol: u.rol || asig.rol, roles: u.roles || asig.roles } : u;
+          });
         }
 
         if (Array.isArray(usuarios)) {
           usuarios = usuarios.map((u) => {
-            const extra = mapaUltAcceso.get(u.id);
-            return extra ? { ...u, ultimo_acceso: u.ultimo_acceso || extra.ultimo_acceso, totp_activo: u.totp_activo ?? extra.totp_activo } : u;
+            const extraPlat = (u.id != null ? mapaUltAcceso.get(Number(u.id)) : null)
+              || mapaUltAccesoPorUsuario.get(normUsuario(u.usuario))
+              || null;
+            const extraCfg = u.id != null ? mapaCfg.get(Number(u.id)) : null;
+            const mejorAccesoMs = masRecienteMs(
+              u.ultimo_acceso,
+              u.ultima_actividad,
+              extraCfg?.ultimo_acceso,
+              extraCfg?.ultima_actividad,
+              extraPlat?.ultimo_acceso,
+              extraPlat?.ultima_actividad,
+            );
+            return {
+              ...u,
+              ultimo_acceso: mejorAccesoMs ? new Date(mejorAccesoMs).toISOString() : (u.ultimo_acceso || extraCfg?.ultimo_acceso || extraPlat?.ultimo_acceso || null),
+              totp_activo: u.totp_activo ?? u.dos_pasos ?? extraCfg?.totp_activo ?? extraCfg?.dos_pasos ?? extraPlat?.totp_activo,
+            };
           });
         }
 
@@ -684,6 +762,7 @@ async function sincronizarGesPro(req, res) {
           diag,
           auditoria,
           usuarios,
+          accesosPorUsuario,
           bcv,
           puenteSeniat,
           latenciaMs,

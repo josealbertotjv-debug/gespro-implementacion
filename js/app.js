@@ -86,6 +86,36 @@ function fmtFecha(iso) {
   return `${Number(d)} ${meses[Number(m) - 1] || m} ${y}`;
 }
 
+function textoRelativoDesdeMs(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60000));
+  if (diffMin < 2) return 'Hace instantes';
+  if (diffMin < 60) return `Hace ${diffMin} min`;
+  const diffH = Math.floor(diffMin / 60);
+  if (diffH < 24) return `Hace ${diffH} h`;
+  const diffD = Math.floor(diffH / 24);
+  if (diffD === 1) return 'Ayer';
+  if (diffD <= 45) return `Hace ${diffD} días`;
+  return fmtFecha(new Date(ms).toISOString().slice(0, 10));
+}
+
+function fmtFechaHoraLocal(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  try {
+    return new Intl.DateTimeFormat('es-VE', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toLocaleString();
+  }
+}
+
+function ultimoAccesoUsuario(u) {
+  const ms = Number(u?.ultimoAccesoMs || 0) || (u?.ultimoAccesoIso ? Date.parse(u.ultimoAccesoIso) : 0) || null;
+  if (ms && Number.isFinite(ms)) {
+    return { texto: textoRelativoDesdeMs(ms), titulo: fmtFechaHoraLocal(ms) };
+  }
+  return { texto: u?.ultimoAcceso || 'Sin acceso registrado', titulo: '' };
+}
+
 function iniciales(nombre) {
   return String(nombre || 'GP')
     .trim()
@@ -1276,7 +1306,9 @@ function renderUso(emp, m) {
             </tr>
           </thead>
           <tbody class="num">
-            ${emp.usuarios.map((u) => `
+            ${emp.usuarios.map((u) => {
+              const acc = ultimoAccesoUsuario(u);
+              return `
               <tr>
                 <td>
                   <div class="user-cell">
@@ -1296,10 +1328,11 @@ function renderUso(emp, m) {
                     <span style="font-size:12px;font-weight:700">${u.academiaPct}%</span>
                   </div>
                 </td>
-                <td>${esc(u.ultimoAcceso)}</td>
+                <td${acc.titulo ? ` title="${esc(acc.titulo)}"` : ''}>${esc(acc.texto)}</td>
                 <td>${badgeUser(u.estado)}</td>
               </tr>
-            `).join('')}
+            `;
+            }).join('')}
           </tbody>
         </table>
       </div>
