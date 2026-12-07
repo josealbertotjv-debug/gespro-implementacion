@@ -17,6 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { obtenerTelemetriaDemos } from './lib/demos-telemetria.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const PORT = Number(process.env.PORT || 4350);
@@ -643,12 +644,13 @@ async function sincronizarGesPro(req, res) {
     let mantenerSesionSuper = false;
 
     try {
-      const [empresasRaw, puenteSeniat, plataformaUsuarios, eventosAccesoRaw, errUsuariosRes] = await Promise.all([
+      const [empresasRaw, puenteSeniat, plataformaUsuarios, eventosAccesoRaw, errUsuariosRes, demosRes] = await Promise.all([
         apiGet(base, '/api/empresas?resumen=1', authHeaders),
         apiGet(base, '/api/seniat/puente', authHeaders),
         apiGet(base, '/api/plataforma/usuarios', authHeaders),
         esSuperadmin ? apiGet(base, '/api/seguridad/eventos?evento=ACCESO&limite=2000', authHeaders) : Promise.resolve(null),
         esAdmin ? apiGetDetalle(base, '/api/config/errores-usuarios?dias=14&incluir_pruebas=1', authHeaders) : Promise.resolve(null),
+        (esSuperadmin || esAdmin) ? obtenerTelemetriaDemos({ dias: 14 }).catch(() => null) : Promise.resolve(null),
       ]);
 
       if (!Array.isArray(empresasRaw)) {
@@ -785,6 +787,8 @@ async function sincronizarGesPro(req, res) {
             ? { disponible: false, versionPendiente: true }
             : null);
 
+      const demosUso = demosRes ? { disponible: true, ...demosRes } : null;
+
       return enviarJson(res, 200, {
         ok: true,
         origen: base,
@@ -794,6 +798,7 @@ async function sincronizarGesPro(req, res) {
         totalEmpresas: empresasProcesadas.length,
         empresas: empresasProcesadas,
         erroresUsuarios,
+        demosUso,
       });
     } finally {
       if (!mantenerSesionSuper) {
@@ -904,6 +909,21 @@ async function erroresUsuariosInterpretar(req, res) {
   return enviarJson(res, 200, r.data);
 }
 
+async function demosUsoGet(req, res, reqUrl) {
+  const ses = obtenerSuperSesion(req);
+  if (!ses && !esPeticionLocal(req)) {
+    return enviarJson(res, 401, { error: 'Conecta con GesPro Administrativo para consultar el uso de demos en tiempo real.' });
+  }
+  try {
+    const dias = Math.min(Math.max(Number(reqUrl.searchParams.get('dias')) || 14, 1), 30);
+    const forzar = reqUrl.searchParams.get('forzar') === '1';
+    const datos = await obtenerTelemetriaDemos({ dias, forzar });
+    return enviarJson(res, 200, { disponible: true, ...datos });
+  } catch (err) {
+    return enviarJson(res, 500, { error: err.message || 'No se pudo leer la telemetría de demos.' });
+  }
+}
+
 const server = createServer(async (req, res) => {
   const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
 
@@ -937,6 +957,10 @@ const server = createServer(async (req, res) => {
 
   if (reqUrl.pathname === '/api/errores-usuarios/interpretar' && req.method === 'POST') {
     return erroresUsuariosInterpretar(req, res);
+  }
+
+  if (reqUrl.pathname === '/api/demos-uso' && req.method === 'GET') {
+    return demosUsoGet(req, res, reqUrl);
   }
 
   let relPath = decodeURIComponent(reqUrl.pathname);

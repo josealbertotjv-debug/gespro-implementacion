@@ -4,7 +4,7 @@
    ===================================================================== */
 
 (() => {
-const { ACADEMIA_URL, FASES_PLANTILLA, MODULOS_CATALOGO, crearDatosIniciales, crearEmpresaNueva, crearDemoErroresUsuarios } = window.GesProPulseData;
+const { ACADEMIA_URL, FASES_PLANTILLA, MODULOS_CATALOGO, crearDatosIniciales, crearEmpresaNueva, crearDemoErroresUsuarios, crearDemoUsoDemos } = window.GesProPulseData;
 
 const STORAGE_KEY = 'gespro_pulse_estado_v1';
 const THEME_KEY = 'gespro_pulse_tema_v1';
@@ -62,6 +62,19 @@ const state = {
     iaCargando: null,
     iaResultados: {},
     iaErrores: {},
+  },
+  demos: {
+    cargado: false,
+    cargando: false,
+    disponible: false,
+    error: null,
+    datos: null,
+    dias: 14,
+    filtroEstado: 'todos',
+    demoSeleccionado: 'todos',
+    autoRefresh: true,
+    ultimoRefrescoHora: null,
+    timerId: null,
   },
 };
 
@@ -547,6 +560,9 @@ function renderChrome() {
   const totalErrTab = errDatos?.resumen?.totalErrores;
   const hayFriccionAlta = (errDatos?.porPersona || []).some((p) => p.nivelFriccion === 'alto');
   const puedeVerErrores = !state.exclusivoCliente && (!state.accesoUsuarios || state.esSuperadminPortal || state.esAdminPortal);
+  const demosDatos = obtenerDatosDemosActivos();
+  const resDemosTab = demosDatos?.resumen;
+  const puedeVerDemos = !state.exclusivoCliente && (!state.accesoUsuarios || state.esSuperadminPortal || state.esAdminPortal);
   const tabs = [
     { id: 'resumen', ico: '📊', label: 'Resumen' },
     { id: 'flujo', ico: '🗺️', label: 'Implementación', cnt: `${m.doneTareas}/${m.totalTareas}` },
@@ -556,6 +572,12 @@ function renderChrome() {
   if (puedeVerErrores) {
     tabs.push({ id: 'errores', ico: '🛡️', label: 'Errores por Usuario', cnt: totalErrTab !== undefined ? fmtNum(totalErrTab) : undefined, alert: hayFriccionAlta && totalErrTab > 0 });
   } else if (state.tab === 'errores') {
+    state.tab = 'resumen';
+  }
+  if (puedeVerDemos) {
+    const cntDemos = resDemosTab ? `${resDemosTab.demosUsados}/${resDemosTab.totalDemos}` : undefined;
+    tabs.push({ id: 'demos', ico: '🧪', label: 'Demos', cnt: cntDemos, live: (resDemosTab?.demosActivosAhora || 0) > 0 });
+  } else if (state.tab === 'demos') {
     state.tab = 'resumen';
   }
   if (!state.exclusivoCliente && (!state.accesoUsuarios || state.data.empresas.length > 1)) {
@@ -575,7 +597,7 @@ function renderChrome() {
     <button type="button" role="tab" aria-selected="${state.tab === t.id}" class="tab ${state.tab === t.id ? 'active' : ''}" data-tab="${t.id}">
       <span aria-hidden="true">${t.ico}</span>
       <span>${esc(t.label)}</span>
-      ${t.cnt !== undefined ? `<span class="cnt ${t.alert ? 'alert' : ''}">${esc(t.cnt)}</span>` : ''}
+      ${t.cnt !== undefined ? `<span class="cnt ${t.alert ? 'alert' : ''} ${t.live ? 'live' : ''}">${t.live ? '<i class="demo-mini-dot"></i>' : ''}${esc(t.cnt)}</span>` : ''}
     </button>
   `).join('');
 
@@ -742,6 +764,7 @@ function bindPortalAccesoEvents() {
       state.esAdminPortal = !!json.esAdmin || !!json.esSuperadmin;
       state.gpMensajes.cargado = false;
       aplicarErroresDesdeSync(json.erroresUsuarios);
+      aplicarDemosDesdeSync(json.demosUso);
       state.modo = 'cliente';
       state.tab = lista.length > 1 ? 'portafolio' : 'resumen';
       state.faseSeleccionadaResumen = null;
@@ -2290,6 +2313,7 @@ function abrirModalConectarServidor() {
       state.esAdminPortal = !!json.esAdmin || !!json.esSuperadmin;
       state.gpMensajes.cargado = false;
       aplicarErroresDesdeSync(json.erroresUsuarios);
+      aplicarDemosDesdeSync(json.demosUso);
       state.empresaId = nuevasLista[0].id;
       state.faseSeleccionadaResumen = null;
       state.tab = 'portafolio';
@@ -3295,6 +3319,634 @@ function bindErroresEvents(emp) {
   }
 }
 
+/* ---------------- VISTA 8: DEMOS COMERCIALES EN TIEMPO REAL ---------------- */
+function horaActualReloj() {
+  try {
+    return new Intl.DateTimeFormat('es-VE', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date());
+  } catch {
+    return new Date().toTimeString().slice(0, 8);
+  }
+}
+
+function aplicarDemosDesdeSync(payload) {
+  state.demos.error = null;
+  if (!payload || !payload.disponible) {
+    state.demos.cargado = false;
+    state.demos.disponible = false;
+    state.demos.datos = null;
+    return;
+  }
+  state.demos.cargado = true;
+  state.demos.disponible = true;
+  state.demos.datos = payload;
+  state.demos.dias = Number(payload.ventanaDias || 14);
+  state.demos.ultimoRefrescoHora = horaActualReloj();
+}
+
+function obtenerDatosDemosActivos() {
+  if (state.demos.datos) return state.demos.datos;
+  if (!state.data.fuenteReal) {
+    const muestra = crearDemoUsoDemos();
+    const d = Math.min(Math.max(Number(state.demos.dias) || 14, 1), 14);
+    muestra.ventanaDias = state.demos.dias || 14;
+    if (d < muestra.serieDiaria.length) {
+      muestra.serieDiaria = muestra.serieDiaria.slice(-d);
+      muestra.demos = muestra.demos.map((x) => ({ ...x, serieDiaria: x.serieDiaria.slice(-d) }));
+    }
+    return muestra;
+  }
+  return null;
+}
+
+async function cargarUsoDemos({ forzar = false, silencioso = false } = {}) {
+  if (!state.servidorVivo) return;
+  if (state.demos.cargando) return;
+  state.demos.cargando = true;
+  if (!silencioso) {
+    state.demos.error = null;
+    render();
+  }
+  try {
+    const qs = new URLSearchParams({ dias: String(state.demos.dias || 14) });
+    if (forzar) qs.set('forzar', '1');
+    const res = await fetch(`/api/demos-uso?${qs.toString()}`, { cache: 'no-store' });
+    const json = await leerJsonSeguro(res);
+    if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+    state.demos.cargado = true;
+    state.demos.disponible = !!json.disponible;
+    state.demos.datos = json.disponible ? json : null;
+    state.demos.error = null;
+    state.demos.ultimoRefrescoHora = horaActualReloj();
+    if (state.demos.demoSeleccionado !== 'todos'
+      && !(json.demos || []).some((d) => d.clave === state.demos.demoSeleccionado)) {
+      state.demos.demoSeleccionado = 'todos';
+    }
+  } catch (err) {
+    state.demos.cargado = true;
+    if (!silencioso) state.demos.error = mensajeErrorRed(err);
+  } finally {
+    state.demos.cargando = false;
+    if (state.tab === 'demos' || !silencioso) render();
+    else renderChrome();
+  }
+}
+
+function gestionarTimerDemos() {
+  const debeCorrer = state.tab === 'demos'
+    && state.demos.autoRefresh
+    && state.servidorVivo
+    && !!state.data.fuenteReal;
+  if (debeCorrer && !state.demos.timerId) {
+    state.demos.timerId = setInterval(() => {
+      if (document.hidden || state.tab !== 'demos' || !state.demos.autoRefresh) return;
+      void cargarUsoDemos({ forzar: true, silencioso: true });
+    }, 30_000);
+  } else if (!debeCorrer && state.demos.timerId) {
+    clearInterval(state.demos.timerId);
+    state.demos.timerId = null;
+  }
+}
+
+function fmtFechaHoraDemo(fechaHora) {
+  if (!fechaHora) return 'Sin registro';
+  const [f, h] = String(fechaHora).split(' ');
+  return `${fmtFecha(f)}${h ? ` · ${h}` : ''}`;
+}
+
+function renderGraficoUsoPorDemo(demos = [], demoSel = 'todos') {
+  if (!demos.length) {
+    return `<div class="err-empty-chart">No se detectaron instancias de demos en el servidor.</div>`;
+  }
+  const W = 540;
+  const rowH = 44;
+  const padT = 10;
+  const padB = 10;
+  const labelW = 152;
+  const rightW = 128;
+  const barAreaW = W - labelW - rightW;
+  const H = padT + demos.length * rowH + padB;
+  const maxVal = Math.max(...demos.map((d) => Number(d.totalInteracciones || 0)), 1);
+
+  const colorDot = (est) => (est === 'en_vivo' ? '#10b981' : est === 'caliente' ? '#0ea5e9' : est === 'tibio' ? '#f59e0b' : '#94a3b8');
+
+  const rows = demos.map((d, i) => {
+    const y = padT + i * rowH;
+    const cy = y + rowH / 2;
+    const barY = cy - 9;
+    const barH = 18;
+    const total = Number(d.totalInteracciones || 0);
+    const lec = Number(d.lecturas || 0);
+    const escW = Number(d.pruebasEscritura || 0);
+    const wLec = total > 0 ? Math.max(lec > 0 ? 4 : 0, (lec / maxVal) * barAreaW) : 0;
+    const wEsc = total > 0 ? Math.max(escW > 0 ? 5 : 0, (escW / maxVal) * barAreaW) : 0;
+    const sumW = wLec + wEsc;
+    const scale = sumW > barAreaW ? barAreaW / sumW : 1;
+    const wL = wLec * scale;
+    const wE = wEsc * scale;
+    const selected = demoSel === d.clave;
+    const shortName = d.nombre.replace(/^Demo\s+/i, '');
+    const nameDisp = shortName.length > 19 ? `${shortName.slice(0, 18)}…` : shortName;
+    const tip = `${d.nombre} (${d.estadoEtiqueta})\nIngresos: ${d.ingresos} · Consultas: ${lec} · Pruebas: ${escW}\nÚltima revisión: ${d.ultimaRevision ? `${d.ultimaRevision} (${d.ultimaRevisionRelativa})` : 'Nunca revisado'}\nClic para filtrar el gráfico diario`;
+
+    return `
+      <g class="demo-bar-row ${selected ? 'selected' : ''}" data-demo-select="${esc(d.clave)}" role="button" tabindex="0">
+        <title>${esc(tip)}</title>
+        <rect x="2" y="${y + 2}" width="${W - 4}" height="${rowH - 4}" rx="9" fill="${selected ? 'rgba(31,95,170,.11)' : 'transparent'}" stroke="${selected ? 'var(--brand)' : 'transparent'}" stroke-width="1.2"/>
+        <circle cx="15" cy="${cy}" r="4.5" fill="${colorDot(d.estadoUso)}"/>
+        <text x="27" y="${cy - 2}" font-size="12" font-weight="700" fill="var(--ink)">${esc(nameDisp)}</text>
+        <text x="27" y="${cy + 12}" font-size="10.2" fill="var(--muted)">${esc(d.ultimaRevisionRelativa)}</text>
+        <rect x="${labelW}" y="${barY}" width="${barAreaW}" height="${barH}" rx="6" fill="var(--surface-3)" ${total === 0 ? 'stroke="var(--line-strong)" stroke-dasharray="4 3"' : ''}/>
+        ${total > 0 ? `
+          ${wL > 0 ? `<rect x="${labelW}" y="${barY}" width="${wL.toFixed(1)}" height="${barH}" rx="5" fill="#2563eb"/>` : ''}
+          ${wE > 0 ? `<rect x="${(labelW + wL).toFixed(1)}" y="${barY}" width="${wE.toFixed(1)}" height="${barH}" rx="5" fill="#10b981"/>` : ''}
+        ` : `
+          <text x="${labelW + barAreaW / 2}" y="${cy + 3.5}" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--muted)">Sin ingresos reales</text>
+        `}
+        <text x="${labelW + barAreaW + 10}" y="${cy - 1}" font-size="12" font-weight="800" fill="${total > 0 ? 'var(--ink)' : 'var(--muted)'}">${total > 0 ? fmtNum(total) : '0'}</text>
+        <text x="${labelW + barAreaW + 10}" y="${cy + 12}" font-size="10.2" fill="var(--muted)">${d.ingresos} ing. · ${d.modulosCount} mód.</text>
+      </g>`;
+  }).join('');
+
+  return `
+    <div class="err-legend">
+      <span><i style="background:#2563eb"></i>Consultas / exploración (GET)</span>
+      <span><i style="background:#10b981"></i>Pruebas operativas (escrituras)</span>
+      <span class="demo-hint-txt">· Clic en una barra para filtrar evolución diaria</span>
+    </div>
+    <svg viewBox="0 0 ${W} ${H}" class="err-chart-svg demo-svg-interactive" role="img" aria-label="Uso y pruebas por demo comercial">
+      ${rows}
+    </svg>`;
+}
+
+function renderGraficoDemosDiario(datos, demoSel = 'todos') {
+  const demoObj = demoSel !== 'todos' ? (datos.demos || []).find((d) => d.clave === demoSel) : null;
+  const serie = demoObj ? (demoObj.serieDiaria || []) : (datos.serieDiaria || []);
+  if (!serie.length) {
+    return `<div class="err-empty-chart">Sin actividad registrada en el período.</div>`;
+  }
+  const W = 540, H = 215, pL = 38, pR = 14, pT = 18, pB = 30;
+  const maxVal = Math.max(...serie.map((d) => Number(d.total || 0)), 1);
+  const innerW = W - pL - pR;
+  const innerH = H - pT - pB;
+  const slot = innerW / serie.length;
+  const barW = Math.max(8, Math.min(28, slot * 0.62));
+  const yOf = (v) => pT + innerH - (v / maxVal) * innerH;
+
+  const gridLines = [0, 0.5, 1].map((f) => {
+    const val = Math.round(maxVal * f);
+    const y = yOf(val);
+    return `<line x1="${pL}" x2="${W - pR}" y1="${y}" y2="${y}" stroke="var(--line)" stroke-dasharray="${f === 0 ? '' : '3 3'}"/>
+      <text x="${pL - 6}" y="${y + 4}" text-anchor="end" font-size="10.5" fill="var(--muted)">${val}</text>`;
+  }).join('');
+
+  const bars = serie.map((d, i) => {
+    const cx = pL + slot * i + slot / 2;
+    const x = cx - barW / 2;
+    const ing = Number(d.ingresos || 0);
+    const escN = Number(d.escrituras || 0);
+    const lec = d.lecturas !== undefined ? Number(d.lecturas || 0) : Math.max(0, Number(d.total || 0) - ing - escN);
+    const tot = Number(d.total || 0);
+    const hLec = (lec / maxVal) * innerH;
+    const hEsc = (escN / maxVal) * innerH;
+    const hIng = (ing / maxVal) * innerH;
+    const yLec = pT + innerH - hLec;
+    const yEsc = yLec - hEsc;
+    const yIng = yEsc - hIng;
+    const lbl = `${String(d.dia).slice(8, 10)}/${String(d.dia).slice(5, 7)}`;
+    const showLbl = serie.length <= 10 || i === 0 || i === serie.length - 1 || i % Math.ceil(serie.length / 7) === 0;
+    const tip = `${lbl}${demoObj ? ` · ${demoObj.nombre}` : ' · Todos los demos'}\nTotal: ${tot} acciones · ${ing} ingreso(s) · ${lec} consulta(s) · ${escN} prueba(s) con escritura`;
+    return `<g>
+      <title>${esc(tip)}</title>
+      ${hLec > 0 ? `<rect x="${x}" y="${yLec}" width="${barW}" height="${hLec}" rx="3" fill="#2563eb"/>` : ''}
+      ${hEsc > 0 ? `<rect x="${x}" y="${yEsc}" width="${barW}" height="${hEsc}" rx="2" fill="#10b981"/>` : ''}
+      ${hIng > 0 ? `<rect x="${x}" y="${yIng}" width="${barW}" height="${hIng}" rx="3" fill="#7c3aed"/>` : ''}
+      ${tot > 0 && serie.length <= 14 ? `<text x="${cx}" y="${Math.max(12, yIng - 4)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--ink-2)">${tot}</text>` : ''}
+      ${showLbl ? `<text x="${cx}" y="${H - 10}" text-anchor="middle" font-size="10.5" fill="var(--muted)">${esc(lbl)}</text>` : ''}
+    </g>`;
+  }).join('');
+
+  return `
+    <div class="err-legend">
+      <span><i style="background:#2563eb"></i>Consultas</span>
+      <span><i style="background:#10b981"></i>Pruebas (escrituras)</span>
+      <span><i style="background:#7c3aed"></i>Ingresos (Login)</span>
+    </div>
+    <svg viewBox="0 0 ${W} ${H}" class="err-chart-svg" role="img" aria-label="Evolución diaria de actividad en demos">
+      ${gridLines}${bars}
+    </svg>`;
+}
+
+function renderGraficoModulosDemos(modulosTop = []) {
+  const lista = modulosTop.slice(0, 10);
+  if (!lista.length) {
+    return `<div class="err-empty-chart">Ningún prospecto ha abierto módulos aún en esta ventana de tiempo.</div>`;
+  }
+  const W = 520;
+  const rowH = 34;
+  const padT = 6;
+  const padB = 6;
+  const labelW = 176;
+  const rightW = 104;
+  const barAreaW = W - labelW - rightW;
+  const H = padT + lista.length * rowH + padB;
+  const maxVal = Math.max(...lista.map((m) => Number(m.total || 0)), 1);
+
+  const rows = lista.map((m, i) => {
+    const y = padT + i * rowH;
+    const cy = y + rowH / 2;
+    const barY = cy - 7;
+    const barH = 14;
+    const wLec = m.lecturas > 0 ? Math.max(4, (m.lecturas / maxVal) * barAreaW) : 0;
+    const wEsc = m.escrituras > 0 ? Math.max(5, (m.escrituras / maxVal) * barAreaW) : 0;
+    const scale = (wLec + wEsc) > barAreaW ? barAreaW / (wLec + wEsc) : 1;
+    const wL = wLec * scale;
+    const wE = wEsc * scale;
+    const lbl = `${m.icono} ${m.nombre}`;
+    const lblDisp = lbl.length > 23 ? `${lbl.slice(0, 22)}…` : lbl;
+    const tip = `${m.nombre}\nTotal: ${m.total} (${m.lecturas} consultas · ${m.escrituras} pruebas)\nUsado en ${m.demosCount} demo(s)`;
+    return `<g>
+      <title>${esc(tip)}</title>
+      <text x="4" y="${cy + 4}" font-size="11.8" font-weight="600" fill="var(--ink)">${esc(lblDisp)}</text>
+      <rect x="${labelW}" y="${barY}" width="${barAreaW}" height="${barH}" rx="5" fill="var(--surface-3)"/>
+      ${wL > 0 ? `<rect x="${labelW}" y="${barY}" width="${wL.toFixed(1)}" height="${barH}" rx="4" fill="#2563eb"/>` : ''}
+      ${wE > 0 ? `<rect x="${(labelW + wL).toFixed(1)}" y="${barY}" width="${wE.toFixed(1)}" height="${barH}" rx="4" fill="#10b981"/>` : ''}
+      <text x="${labelW + barAreaW + 8}" y="${cy + 4}" font-size="11.5" font-weight="700" fill="var(--ink)">${fmtNum(m.total)} <tspan font-size="10" font-weight="500" fill="var(--muted)">(${m.demosCount} d.)</tspan></text>
+    </g>`;
+  }).join('');
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" class="err-chart-svg" role="img" aria-label="Módulos más explorados y probados en demos">
+      ${rows}
+    </svg>`;
+}
+
+function renderMatrizDemosModulos(demos = [], modulosTop = []) {
+  const cols = modulosTop.slice(0, 9);
+  if (!demos.length || !cols.length) {
+    return `<div class="err-empty-chart">La matriz Demo × Módulo aparecerá automáticamente en cuanto un prospecto abra su primer módulo.</div>`;
+  }
+  const corto = (n) => {
+    const mapa = {
+      'Panel Ejecutivo': 'Dashboard',
+      'Ventas y CxC': 'Ventas/CxC',
+      'Cotizaciones y Pedidos': 'Pedidos',
+      'CRM y Vendedores': 'CRM',
+      'Punto de Venta (POS)': 'POS',
+      'Compras y CxP': 'Compras',
+      'Inventario y Despachos': 'Inventario',
+      'Bancos y Tesorería': 'Bancos',
+      Contabilidad: 'Contab.',
+      'Reportes e IA': 'Reportes',
+      'Costos e Importaciones': 'Costos/Imp.',
+      'RRHH y Nómina': 'Nómina',
+      Manufactura: 'Manuf.',
+      'Comprobantes QR / Portal': 'Portal/QR',
+      'Proyectos y SSL': 'Proyectos',
+      'Configuración / GP Mensajes': 'Config',
+    };
+    return mapa[n] || n.slice(0, 10);
+  };
+
+  return `
+    <div class="demo-matrix-wrap">
+      <table class="demo-matrix">
+        <thead>
+          <tr>
+            <th class="sticky-col">Demo / Prospecto</th>
+            ${cols.map((c) => `<th title="${esc(c.nombre)}"><span class="dm-ico">${c.icono}</span><span>${esc(corto(c.nombre))}</span></th>`).join('')}
+          </tr>
+        </thead>
+        <tbody>
+          ${demos.map((d) => {
+            const mapa = new Map((d.modulosUsados || []).map((m) => [m.id, m]));
+            const dotCls = d.estadoUso === 'en_vivo' ? 'ok' : d.estadoUso === 'caliente' ? 'sky' : d.estadoUso === 'tibio' ? 'warn' : 'muted';
+            return `
+              <tr>
+                <td class="sticky-col">
+                  <div class="dm-demo-name">
+                    <i class="dm-dot ${dotCls}"></i>
+                    <div>
+                      <strong>${esc(d.nombre.replace(/^Demo\s+/i, ''))}</strong>
+                      <span>${esc(d.ultimaRevisionRelativa)}</span>
+                    </div>
+                  </div>
+                </td>
+                ${cols.map((c) => {
+                  const hit = mapa.get(c.id);
+                  if (!hit) return `<td class="dm-cell empty" title="${esc(`${d.nombre} aún no abrió ${c.nombre}`)}">·</td>`;
+                  const probado = hit.escrituras > 0;
+                  const tip = `${d.nombre} · ${c.nombre}\n${probado ? 'Probado activamente' : 'Explorado (solo lectura)'}\nConsultas: ${hit.lecturas} · Pruebas: ${hit.escrituras}\nÚltima vez: ${hit.ultimaVez || '—'} (${hit.ultimaVezRelativa})`;
+                  return `<td class="dm-cell ${probado ? 'tested' : 'explored'}" title="${esc(tip)}">
+                    <span>${probado ? '✍️' : '👁'} ${fmtNum(hit.total)}</span>
+                  </td>`;
+                }).join('')}
+              </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
+    <div class="demo-matrix-legend">
+      <span><i class="dm-chip tested">✍️ Probado</i> Creó o modificó registros reales</span>
+      <span><i class="dm-chip explored">👁 Explorado</i> Consultó pantallas y datos</span>
+      <span><i class="dm-chip empty">·</i> Sin revisar todavía</span>
+    </div>`;
+}
+
+function renderDemos() {
+  const st = state.demos;
+  const datos = obtenerDatosDemosActivos();
+  const esDemo = !state.data.fuenteReal || !!datos?.esDemo;
+
+  const aviso = st.cargando && !datos
+    ? `<div class="consultor-ribbon">⏳ Leyendo actividad en tiempo real de todos los demos comerciales…</div>`
+    : st.error
+      ? `<div class="demo-banner"><div><strong>Conexión requerida</strong> · ${esc(st.error)}</div><button type="button" class="btn sm ok" data-action="conectar-gespro">🔌 Conectar con GesPro</button></div>`
+      : esDemo
+        ? `<div class="demo-banner"><div><strong>Vista de demostración</strong> · Estás viendo métricas de muestra. Al conectar con GesPro Administrativo se monitorean en vivo y en tiempo real todos los demos desplegados en el servidor.</div>${state.servidorVivo ? `<button type="button" class="btn sm ok" data-action="conectar-gespro">🔌 Conectar GesPro</button>` : ''}</div>`
+        : '';
+
+  if (!datos) {
+    return `${aviso}<div class="card" style="text-align:center;padding:38px 20px"><h2>Sin telemetría de demos cargada</h2><p style="color:var(--muted)">Conecta con tu servidor GesPro Administrativo para ver en tiempo real qué prospectos están usando sus demos.</p>${state.servidorVivo ? `<button type="button" class="btn ok" data-action="conectar-gespro">🔌 Conectar con GesPro</button>` : ''}</div>`;
+  }
+
+  const res = datos.resumen || {};
+  const todosDemos = datos.demos || [];
+  const demosFiltrados = todosDemos.filter((d) => {
+    if (st.filtroEstado === 'usados') return d.usado;
+    if (st.filtroEstado === 'sin_uso') return !d.usado;
+    if (st.filtroEstado === 'en_vivo') return d.activoAhora;
+    return true;
+  });
+
+  const demoFocus = st.demoSeleccionado !== 'todos'
+    ? todosDemos.find((d) => d.clave === st.demoSeleccionado) || null
+    : null;
+
+  const ult = res.ultimaRevisionGlobal;
+  const topMod = res.moduloMasProbado;
+
+  const badgeEstado = (d) => {
+    if (d.estadoUso === 'en_vivo') return { cls: 'ok', txt: '● Activo ahora' };
+    if (d.estadoUso === 'caliente') return { cls: 'info', txt: '🔥 Revisado reciente' };
+    if (d.estadoUso === 'tibio') return { cls: 'warn', txt: '✓ Usado en período' };
+    if (d.estadoUso === 'frio') return { cls: 'neutral', txt: '⏳ Sin uso reciente' };
+    return { cls: 'danger', txt: '⚪ Sin revisar' };
+  };
+
+  return `
+    ${aviso}
+
+    <section class="card demos-toolbar">
+      <div class="demos-toolbar-top">
+        <div class="demos-live-head">
+          <span class="demo-live-pill ${st.autoRefresh && !esDemo ? 'on' : 'paused'}">
+            <i class="demo-pulse-dot"></i>
+            ${esDemo ? 'MODO MUESTRA' : (st.autoRefresh ? 'TIEMPO REAL · 30s' : 'AUTO-REFRESCO PAUSADO')}
+          </span>
+          <div class="demos-live-meta">
+            <strong>Monitoreo en Vivo de Demos Comerciales</strong>
+            <span>Auto-detecta todos los demos desplegados · Filtra bots y refrescos automáticos${st.ultimoRefrescoHora ? ` · Última lectura: <strong>${esc(st.ultimoRefrescoHora)}</strong>` : ''}</span>
+          </div>
+        </div>
+        <div class="demos-toolbar-actions">
+          ${state.servidorVivo && !esDemo ? `
+            <button type="button" class="btn xs ${st.autoRefresh ? '' : 'ok'}" id="btnToggleAutoDemos">
+              ${st.autoRefresh ? '⏸ Pausar vivo' : '▶ Reanudar vivo'}
+            </button>
+            <button type="button" class="btn xs primary" id="btnRefrescarDemos" ${st.cargando ? 'disabled' : ''}>
+              ${st.cargando ? '⏳ Leyendo…' : '↻ Actualizar ahora'}
+            </button>
+          ` : ''}
+        </div>
+      </div>
+
+      <div class="err-toolbar-row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line)">
+        <div class="err-filter-group">
+          <span class="err-lbl">Ventana</span>
+          <div class="chips-inline">
+            ${[
+              { d: 1, lbl: 'Hoy (24h)' },
+              { d: 7, lbl: '7 días' },
+              { d: 14, lbl: '14 días' },
+              { d: 30, lbl: '30 días' },
+            ].map((w) => `
+              <button type="button" class="chip ${st.dias === w.d ? 'active' : ''}" data-demos-dias="${w.d}">${w.lbl}</button>
+            `).join('')}
+          </div>
+        </div>
+        <div class="err-filter-group">
+          <span class="err-lbl">Estado</span>
+          <div class="chips-inline">
+            <button type="button" class="chip ${st.filtroEstado === 'todos' ? 'active' : ''}" data-demos-estado="todos">Todos (${todosDemos.length})</button>
+            <button type="button" class="chip ${st.filtroEstado === 'usados' ? 'active' : ''}" data-demos-estado="usados">Usados (${res.demosUsados || 0})</button>
+            <button type="button" class="chip ${st.filtroEstado === 'sin_uso' ? 'active' : ''}" data-demos-estado="sin_uso">Sin revisar (${res.demosSinUso || 0})</button>
+            <button type="button" class="chip ${st.filtroEstado === 'en_vivo' ? 'active' : ''}" data-demos-estado="en_vivo">🟢 Activos ahora (${res.demosActivosAhora || 0})</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="err-kpis">
+      <div class="kpi-card ${res.demosSinUso > 0 ? 'warn' : 'ok'}">
+        <div class="kpi-lbl">Demos revisados</div>
+        <div class="kpi-val num">${res.demosUsados || 0} <span style="font-size:16px;font-weight:600;color:var(--muted)">/ ${res.totalDemos || 0}</span></div>
+        <div class="kpi-sub">${res.pctDemosUsados || 0}% usados · ${res.demosEnLinea || 0}/${res.totalDemos || 0} en línea${res.demosSinUso ? ` · ${res.demosSinUso} sin abrir` : ''}</div>
+      </div>
+      <div class="kpi-card ${res.demosActivosAhora > 0 ? 'ok' : ''}">
+        <div class="kpi-lbl">Actividad real de prospectos</div>
+        <div class="kpi-val num">${fmtNum(res.totalIngresos || 0)} <span style="font-size:15px;font-weight:600;color:var(--muted)">ingresos</span></div>
+        <div class="kpi-sub">${fmtNum(res.totalInteracciones || 0)} interacciones · ${fmtNum(res.totalPruebas || 0)} pruebas con escritura${res.demosActivosAhora > 0 ? ` · 🟢 ${res.demosActivosAhora} en vivo` : ''}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">Módulo más explorado</div>
+        <div class="kpi-val" style="font-size:18px;line-height:1.25">${topMod ? `${topMod.icono} ${esc(topMod.nombre)}` : 'Sin actividad'}</div>
+        <div class="kpi-sub">${topMod ? `${fmtNum(topMod.total)} acciones en ${topMod.demosCount} demo(s)` : 'Aún no hay módulos consultados'}</div>
+      </div>
+      <div class="kpi-card ${ult ? 'ok' : 'warn'}">
+        <div class="kpi-lbl">Última revisión registrada</div>
+        <div class="kpi-val" style="font-size:21px;line-height:1.2">${esc(ult?.relativa || 'Nunca')}</div>
+        <div class="kpi-sub">${ult ? `${esc(ult.demo)} · ${esc(fmtFechaHoraDemo(ult.fechaHora))}` : 'Ningún demo ha recibido visitas aún'}</div>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Uso y Pruebas por Demo</h2>
+            <p>Comparativa en tiempo real: cuáles demos han sido explorados, cuáles tienen pruebas operativas y cuáles siguen sin revisar.</p>
+          </div>
+          ${demoFocus ? `<button type="button" class="chip active" data-demo-select="todos">✕ Quitar filtro: ${esc(demoFocus.nombre.replace(/^Demo\s+/i, ''))}</button>` : ''}
+        </div>
+        ${renderGraficoUsoPorDemo(todosDemos, st.demoSeleccionado)}
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Evolución Diaria en Tiempo Real</h2>
+            <p>${demoFocus ? `Actividad día a día de <strong>${esc(demoFocus.nombre)}</strong> (${datos.ventanaDias} días).` : `Actividad consolidada de todos los demos en los últimos ${datos.ventanaDias} días (hora Venezuela).`}</p>
+          </div>
+          <select id="selDemoSerie" class="err-select" aria-label="Filtrar evolución diaria por demo">
+            <option value="todos" ${st.demoSeleccionado === 'todos' ? 'selected' : ''}>Todos los demos</option>
+            ${todosDemos.map((d) => `<option value="${esc(d.clave)}" ${st.demoSeleccionado === d.clave ? 'selected' : ''}>${esc(d.nombre)}</option>`).join('')}
+          </select>
+        </div>
+        ${renderGraficoDemosDiario(datos, st.demoSeleccionado)}
+      </div>
+    </section>
+
+    <section class="grid-2-wide">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Matriz Demo × Módulo (Explorado vs. Probado)</h2>
+            <p>Identifica al instante qué módulos revisó cada prospecto y en cuáles llegó a crear o modificar registros.</p>
+          </div>
+        </div>
+        ${renderMatrizDemosModulos(todosDemos, datos.modulosTop || [])}
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Módulos Más Probados</h2>
+            <p>Ranking global de interés de tus clientes potenciales en los últimos ${datos.ventanaDias} días.</p>
+          </div>
+        </div>
+        ${renderGraficoModulosDemos(datos.modulosTop || [])}
+      </div>
+    </section>
+
+    <section class="section-block">
+      <div class="section-head">
+        <div>
+          <h2>Detalle y Seguimiento por Demo (${demosFiltrados.length})</h2>
+          <p>Cuándo fue la última revisión de cada cliente potencial, qué módulos probó y qué acción comercial conviene tomar.</p>
+        </div>
+      </div>
+
+      ${demosFiltrados.length ? `
+        <div class="demos-cards-grid">
+          ${demosFiltrados.map((d) => {
+            const stBadge = badgeEstado(d);
+            const sparkVals = (d.serieDiaria || []).map((x) => Number(x.total || 0));
+            const sparkColor = d.estadoUso === 'en_vivo' ? '#10b981' : d.usado ? '#1a5da8' : '#94a3b8';
+            return `
+              <article class="card demo-card estado-${esc(d.estadoUso)}">
+                <div class="demo-card-head">
+                  <div class="demo-card-title">
+                    <div class="demo-card-badges">
+                      <span class="pill ${stBadge.cls}">${stBadge.txt}</span>
+                      <span class="pill ${d.enLinea ? 'ok' : 'danger'}" title="${d.enLinea ? `Servicio respondiendo en ${d.latenciaMs || '?'} ms` : 'Instancia fuera de línea'}">
+                        ${d.enLinea ? `● En línea${d.latenciaMs ? ` · ${d.latenciaMs}ms` : ''}` : '○ Caído'}
+                      </span>
+                      <span class="pill neutral">${esc(d.tipo)}</span>
+                    </div>
+                    <h3>${esc(d.nombre)}</h3>
+                    <div class="demo-card-sub">${esc(d.cliente)} · ${esc(d.sector)}</div>
+                  </div>
+                  <div class="demo-card-right">
+                    ${d.url ? `<a href="${esc(d.url)}" target="_blank" rel="noopener" class="btn xs">Abrir demo ↗</a>` : ''}
+                    ${sparkVals.length >= 2 ? `<div class="demo-spark" title="Actividad últimos ${datos.ventanaDias} días">${svgSparkline(sparkVals, sparkColor)}</div>` : ''}
+                  </div>
+                </div>
+
+                <div class="demo-last-strip ${d.usado ? '' : 'never'}">
+                  <div class="demo-last-main">
+                    <span class="demo-last-lbl">Última revisión</span>
+                    <strong>${esc(d.ultimaRevisionRelativa)}</strong>
+                    <span class="demo-last-exact">${d.ultimaRevision ? `${esc(fmtFechaHoraDemo(d.ultimaRevision))} (VET)` : 'Sin ingresos registrados'}</span>
+                  </div>
+                  <div class="demo-mini-stats">
+                    <div><strong class="num">${fmtNum(d.ingresos)}</strong><span>Ingresos</span></div>
+                    <div><strong class="num">${fmtNum(d.lecturas)}</strong><span>Consultas</span></div>
+                    <div><strong class="num">${fmtNum(d.pruebasEscritura)}</strong><span>Pruebas</span></div>
+                    <div><strong class="num">${fmtNum(d.diasActivos)}</strong><span>Días act.</span></div>
+                  </div>
+                </div>
+
+                <div class="demo-mods-block">
+                  <h4>Módulos usados y probados (${d.modulosCount})</h4>
+                  ${(d.modulosUsados || []).length ? `
+                    <div class="demo-mod-bars">
+                      ${d.modulosUsados.slice(0, 8).map((m) => `
+                        <div class="demo-mod-row">
+                          <div class="demo-mod-info">
+                            <span class="demo-mod-name">${m.icono} <strong>${esc(m.nombre)}</strong></span>
+                            <span class="demo-mod-meta">
+                              <span class="dm-tag ${m.probado ? 'tested' : 'explored'}">${m.probado ? `✍️ ${m.escrituras} prueba(s)` : '👁 Explorado'}</span>
+                              <span>${fmtNum(m.total)} acc. · ${esc(m.ultimaVezRelativa)}</span>
+                            </span>
+                          </div>
+                          <div class="demo-mod-track">
+                            <span class="demo-mod-fill ${m.probado ? 'tested' : 'explored'}" style="width:${Math.max(6, Math.min(100, m.pct))}%"></span>
+                          </div>
+                        </div>
+                      `).join('')}
+                    </div>
+                  ` : `<div class="demo-mods-empty">Todavía no ha explorado ningún módulo en este demo.</div>`}
+                </div>
+
+                <div class="demo-insight-box">
+                  <strong>💡 Lectura comercial:</strong> ${esc(d.lecturaComercial)}
+                </div>
+              </article>`;
+          }).join('')}
+        </div>
+      ` : `<div class="card" style="text-align:center;padding:28px"><p style="color:var(--muted);margin:0">Ningún demo coincide con el filtro seleccionado.</p></div>`}
+    </section>
+  `;
+}
+
+function bindDemosEvents() {
+  const app = document.getElementById('app');
+
+  document.getElementById('btnRefrescarDemos')?.addEventListener('click', () => {
+    void cargarUsoDemos({ forzar: true, silencioso: false });
+  });
+
+  document.getElementById('btnToggleAutoDemos')?.addEventListener('click', () => {
+    state.demos.autoRefresh = !state.demos.autoRefresh;
+    gestionarTimerDemos();
+    render();
+    toast(state.demos.autoRefresh ? '● Actualización en tiempo real reactivada (cada 30s)' : '⏸ Actualización automática pausada');
+  });
+
+  app.querySelectorAll('[data-demos-dias]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.demos.dias = Number(btn.dataset.demosDias || 14);
+      if (state.servidorVivo && state.data.fuenteReal) {
+        void cargarUsoDemos({ forzar: true, silencioso: false });
+      } else {
+        render();
+      }
+    });
+  });
+
+  app.querySelectorAll('[data-demos-estado]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.demos.filtroEstado = btn.dataset.demosEstado || 'todos';
+      render();
+    });
+  });
+
+  app.querySelectorAll('[data-demo-select]').forEach((el) => {
+    const pick = () => {
+      const k = el.dataset.demoSelect || 'todos';
+      state.demos.demoSeleccionado = (state.demos.demoSeleccionado === k && k !== 'todos') ? 'todos' : k;
+      render();
+    };
+    el.addEventListener('click', pick);
+    el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
+  });
+
+  document.getElementById('selDemoSerie')?.addEventListener('change', (e) => {
+    state.demos.demoSeleccionado = e.target.value || 'todos';
+    render();
+  });
+}
+
 /* ---------------- Render Principal & Delegación de Eventos ---------------- */
 function render() {
   renderChrome();
@@ -3321,6 +3973,13 @@ function render() {
       void cargarErroresUsuarios(emp);
     }
   }
+  else if (state.tab === 'demos') {
+    app.innerHTML = renderDemos();
+    bindDemosEvents();
+    if (state.servidorVivo && state.data.fuenteReal && !state.demos.cargado && !state.demos.cargando) {
+      void cargarUsoDemos({ forzar: false, silencioso: false });
+    }
+  }
   else if (state.tab === 'portafolio') app.innerHTML = renderPortafolio(emp);
   else if (state.tab === 'gpmensajes') {
     app.innerHTML = renderGpMensajes();
@@ -3330,6 +3989,7 @@ function render() {
     }
   }
 
+  gestionarTimerDemos();
   bindChartTooltips(emp);
   bindViewEvents(emp);
 }
@@ -3526,7 +4186,7 @@ async function init() {
     else state.empresaId = state.data.empresas[0]?.id || null;
 
     if (qVista === 'consultor' || qVista === 'cliente') state.modo = qVista;
-    if (['resumen', 'flujo', 'uso', 'salud', 'portafolio'].includes(qTab)) state.tab = qTab;
+    if (['resumen', 'flujo', 'uso', 'salud', 'errores', 'demos', 'portafolio'].includes(qTab)) state.tab = qTab;
   }
 
   // Tema guardado
@@ -3623,6 +4283,11 @@ async function init() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') cerrarModal();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.tab === 'demos' && state.demos.autoRefresh && state.servidorVivo && state.data.fuenteReal) {
+      void cargarUsoDemos({ forzar: true, silencioso: true });
+    }
   });
 
   render();
