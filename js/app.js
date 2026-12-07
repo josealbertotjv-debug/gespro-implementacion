@@ -2426,8 +2426,22 @@ function construirVistaPreviaGp(tipo) {
     alertas.length
       ? `⚠ Atención prioritaria: ${alertas.map((x) => x.emp.nombre).join(', ')}`
       : '✅ Sin alertas críticas de inactividad en las empresas activas.',
-    `🔗 Abrir tablero completo: https://implementacion.gespro.ai`,
   ];
+  const demosData = obtenerDatosDemosActivos();
+  if (demosData?.demos?.length) {
+    const rd = demosData.resumen || {};
+    lineas.push(
+      '',
+      `🧪 DEMOS COMERCIALES (${rd.demosUsados || 0}/${rd.totalDemos || demosData.demos.length} revisados${rd.demosSinUso ? ` · ${rd.demosSinUso} sin abrir` : ''} · ${fmtNum(rd.totalIngresos || 0)} ing.):`,
+      ...demosData.demos.map((d) => {
+        if (!d.usado) return `• ${d.nombre}: Sin revisar (nunca abierto)`;
+        const mods = (d.modulosUsados || []).slice(0, 3).map((x) => `${x.nombre}${x.probado ? '*' : ''}`).join(', ');
+        return `• ${d.nombre}: ${d.estadoEtiqueta} | últ. ${d.ultimaRevision || '—'} (${d.ultimaRevisionRelativa}) | ${d.ingresos} ing.${mods ? ` | ${mods}` : ''}`;
+      }),
+      `🔗 Gráficos de demos en tiempo real: https://implementacion.gespro.ai/?tab=demos`,
+    );
+  }
+  lineas.push(`🔗 Abrir tablero completo: https://implementacion.gespro.ai`);
   return { asunto, texto: lineas.join('\n') };
 }
 
